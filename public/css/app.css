@@ -380,6 +380,10 @@ input[type="checkbox"] { accent-color: var(--accent); }
 }
 .tb-left, .tb-right { display: flex; align-items: center; gap: 6px; flex: none; }
 .tb-transport { display: flex; align-items: center; gap: 2px; }
+.tb-nav { display: flex; align-items: center; gap: 0; padding-right: 8px; margin-right: 2px; border-right: 1px solid var(--line-2); }
+.tb-nav-btn { width: 30px; height: 30px; color: var(--text-2); }
+.tb-nav-btn .ic { width: 20px; height: 20px; }
+.tb-nav-btn:not(:disabled):hover { color: var(--text); }
 .tb-btn { width: 36px; height: 36px; color: var(--text); }
 .tb-btn .ic { width: 22px; height: 22px; }
 .tb-play .ic { width: 30px; height: 30px; }

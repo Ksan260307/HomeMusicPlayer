@@ -8,7 +8,8 @@ import { closeMenu, showMenu } from './ui.js';
 import { VIEWS, SMART } from './views.js';
 import { settingsView, connectView, applyAppearance } from './settings.js';
 import { buildToolbar, buildMiniPlayer, buildFullPlayer, QueueView, buildAutoplayOverlay, openDevicePicker } from './playerbar.js';
-import { parseRoute, go, enc } from './nav.js';
+import { parseRoute, go, enc, replaceHash, goBack, navInfo } from './nav.js';
+import { captureScroll, rememberScroll, savedScroll, applyScroll, scrollToTop, stopRestoring } from './scrollmem.js';
 import { newPlaylistWith, playlistMenu, deviceIcon, targetLabel } from './actions.js';
 import { dragState } from './tracklist.js';
 
@@ -23,7 +24,6 @@ document.documentElement.dataset.layout = layoutName();
 const app = document.getElementById('app');
 const main = h('main#main', { tabindex: '-1' });
 let current = null;
-const scrollMemory = new Map();
 let searchReturn = null;
 
 // ------------------------------------------------------------ スキャン状況の表示
@@ -110,7 +110,12 @@ function makeDropTarget(el, onDrop) {
 
 // ------------------------------------------------------------ スマホ: 上部バーとタブバー
 function buildTopbar() {
-  const back = iconButton('chevron-left', '戻る', () => history.back(), 'tp-back');
+  // 直接開いた画面など戻り先がないときは、その画面が属するタブの一覧へ
+  const back = iconButton('chevron-left', '戻る', () => {
+    const name = parseRoute().name;
+    const tab = TABS.find((t) => t[4].includes(name));
+    goBack(tab ? tab[1] : '#/library');
+  }, 'tp-back');
   const title = h('div.tp-title');
   const device = iconButton('speaker', '再生するデバイス', (e) => openDevicePicker(e.currentTarget), 'tp-btn tp-device');
   const settings = iconButton('settings', '設定', () => go('#/settings'), 'tp-btn');
@@ -205,7 +210,7 @@ function onToolbarSearch(q) {
       go(back);
       return;
     }
-    history.replaceState(null, '', q ? `#/search?q=${enc(q)}` : '#/search');
+    replaceHash(q ? `#/search?q=${enc(q)}` : '#/search');
     current.updateQuery(q);
   } else if (q) {
     searchReturn = location.hash || '#/albums';
@@ -237,38 +242,57 @@ function render({ force = false } = {}) {
   const mobile = layoutName() === 'mobile';
   if (route.name === 'nowplaying') {
     if (mobile && ctl.track) fullPlayer.open();
-    else history.replaceState(null, '', mobile ? '#/library' : '#/albums');
+    else replaceHash(mobile ? '#/library' : '#/albums');
     if (current) return;
   } else if (fullPlayer.isOpen()) fullPlayer.close(true);
 
   if (!route.name || route.name === 'nowplaying') {
-    history.replaceState(null, '', mobile ? '#/library' : '#/albums');
+    replaceHash(mobile ? '#/library' : '#/albums');
     return render({ force: true });
   }
   if (!mobile && route.name === 'library') {
-    history.replaceState(null, '', '#/albums');
+    replaceHash('#/albums');
     return render({ force: true });
   }
   if (!mobile && route.name === 'playlists') {
-    history.replaceState(null, '', '#/albums');
+    replaceHash('#/albums');
     return render({ force: true });
   }
   closeMenu();
   toggleSidebar(false);
-  if (!force && current?.update?.(route)) {
-    current.raw = route.raw;
+  const nav = navInfo();
+  const here = { index: nav.index, route };
+  // 同じ履歴に戻っただけ（フル画面プレイヤーを閉じたときなど）なら作り直さない
+  if (!force && current && current.raw === route.raw && current.nav.index === nav.index) {
     highlightNav();
     return;
   }
+  // 画面を作り直さずに中身だけ切り替えられる画面（PC のアーティストなど）
+  if (!force && current?.update) {
+    const snap = captureScroll(main);
+    if (current.update(route)) {
+      rememberScroll(main, current.nav, snap);
+      current.raw = route.raw;
+      current.routeName = route.name;
+      current.nav = here;
+      const s = nav.type !== 'push' ? savedScroll(here, 'restore') : null;
+      if (s) applyScroll(main, s);
+      else stopRestoring();
+      highlightNav();
+      return;
+    }
+  }
+  // 戻る・進む・再読み込み、または同じ履歴の作り直しなら元の位置へ。新しく開いた画面は一覧なら前回の位置、詳細なら先頭
+  const how = nav.type !== 'push' || current?.nav.index === nav.index ? 'restore' : 'push';
   if (current) {
-    scrollMemory.set(current.raw, main.scrollTop);
+    rememberScroll(main, current.nav);
     current.destroy?.();
   }
   let viewFn = VIEWS[route.name];
   if (route.name === 'settings') viewFn = settingsView;
   if (route.name === 'connect') viewFn = connectView;
   if (!viewFn) {
-    history.replaceState(null, '', mobile ? '#/library' : '#/albums');
+    replaceHash(mobile ? '#/library' : '#/albums');
     return render({ force: true });
   }
   if (!lib.loaded) {
@@ -278,9 +302,10 @@ function render({ force = false } = {}) {
   current = viewFn(route, ctx);
   current.routeName = route.name;
   current.raw = route.raw;
+  current.nav = here;
   main.replaceChildren(current.el);
   main.classList.toggle('fill', !!current.fill);
-  main.scrollTop = scrollMemory.get(route.raw) || 0;
+  applyScroll(main, savedScroll(here, how));
   topbar.el.classList.toggle('scrolled', main.scrollTop > 40);
   const isRoot = ['library', 'artists', 'albums', 'playlists', 'search'].includes(route.name);
   topbar.set(current.title, !isRoot);
@@ -304,12 +329,26 @@ layoutMQ.addEventListener('change', () => {
   render({ force: true });
 });
 
-// ライブラリが更新されたら現在の画面を作り直す（スクロール位置は維持）
+// ライブラリが更新されたら現在の画面を作り直す（同じ履歴の作り直しなのでスクロール位置は維持される）
 lib.on('change', () => {
   if (!current) return;
-  const top = main.scrollTop;
   render({ force: true });
-  main.scrollTop = top;
+});
+
+// 再読み込み・アプリを閉じるときもスクロール位置を残す（iPhone は pagehide が来ないことがあるので visibilitychange も）
+const saveCurrentScroll = () => current?.nav && rememberScroll(main, current.nav);
+window.addEventListener('pagehide', saveCurrentScroll);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') saveCurrentScroll();
+});
+
+// いま開いているタブ・サイドバー項目をもう一度押したら先頭へ
+document.addEventListener('click', (e) => {
+  const a = e.target.closest?.('a.tab, a.sb-item');
+  if (a && !e.ctrlKey && !e.metaKey && !e.shiftKey && a.getAttribute('href') === location.hash) {
+    e.preventDefault();
+    scrollToTop(main);
+  }
 });
 
 // ------------------------------------------------------------ キーボードショートカット
@@ -359,7 +398,7 @@ async function start() {
   try {
     const st = await api.get('/api/status');
     if (st.isHost && !st.config.musicFolders.length) {
-      history.replaceState(null, '', '#/settings');
+      replaceHash('#/settings');
       toast('はじめに音楽フォルダを設定してください');
     }
     if (st.progress) conn.emit('scan', st.progress);

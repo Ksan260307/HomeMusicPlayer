@@ -225,8 +225,8 @@ function artistsView(route) {
   // PC: 左にアーティスト一覧、右に詳細
   const selectedName = route.arg || sessionStorage.getItem('hmp-artist') || lib.artists[0]?.name;
   let detail = null;
-  const listEl = h('div.artist-list', { role: 'listbox', 'aria-label': 'アーティスト' });
-  const detailEl = h('div.artist-detail');
+  const listEl = h('div.artist-list', { role: 'listbox', 'aria-label': 'アーティスト', dataset: { scrollKey: 'artist-list' } });
+  const detailEl = h('div.artist-detail', { dataset: { scrollKey: 'artist-detail' } });
   const filter = h('input.input.small', { type: 'search', placeholder: 'アーティストを絞り込み', 'aria-label': 'アーティストを絞り込み' });
   const items = new Map();
   for (const ar of lib.artists) {
@@ -479,7 +479,7 @@ function searchView(route, ctx) {
   if (mobile) {
     const input = h('input.input.search-input', { type: 'search', value: q, placeholder: 'アーティスト、曲、アルバム', 'aria-label': '検索', enterkeyhint: 'search', autocomplete: 'off' });
     const update = debounce(() => {
-      history.replaceState(null, '', `#/search?q=${enc(input.value)}`);
+      replaceHash(`#/search?q=${enc(input.value)}`);
       render(input.value);
     }, 200);
     input.addEventListener('input', update);
