@@ -1,0 +1,116 @@
+// 設定の読み書き（data/config.json）
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const PUBLIC_DIR = path.join(ROOT, 'public');
+export const DATA_DIR = process.env.HMP_DATA_DIR
+  ? path.resolve(process.env.HMP_DATA_DIR)
+  : path.join(ROOT, 'data');
+
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
+
+const DEFAULTS = {
+  musicFolders: [],
+  port: 8686,
+  // LAN 内の他の端末からのアクセスにトークン（QRコードに含まれる）を必須にする
+  requireToken: true,
+  token: null,
+  serverName: os.hostname(),
+};
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function writeJsonAtomic(file, data) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--music' && argv[i + 1]) out.music = argv[++i];
+    else if (a.startsWith('--music=')) out.music = a.slice(8);
+    else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]);
+    else if (a.startsWith('--port=')) out.port = Number(a.slice(7));
+    else if (a === '--no-open') out.noOpen = true;
+  }
+  return out;
+}
+
+export const args = parseArgs(process.argv.slice(2));
+
+class Config {
+  constructor() {
+    const saved = readJson(CONFIG_FILE) || {};
+    this.data = { ...DEFAULTS, ...saved };
+    let dirty = !fs.existsSync(CONFIG_FILE);
+    if (!this.data.token) {
+      this.data.token = crypto.randomBytes(18).toString('base64url');
+      dirty = true;
+    }
+    const envMusic = process.env.HMP_MUSIC;
+    const cliMusic = args.music || envMusic;
+    if (cliMusic) {
+      const p = path.resolve(cliMusic);
+      if (!this.data.musicFolders.includes(p)) {
+        this.data.musicFolders = [p, ...this.data.musicFolders.filter((f) => f !== p)];
+        dirty = true;
+      }
+    }
+    if (args.port) this.data.port = args.port;
+    else if (process.env.HMP_PORT) this.data.port = Number(process.env.HMP_PORT);
+    if (dirty) this.save();
+  }
+
+  get(key) {
+    return this.data[key];
+  }
+
+  update(patch) {
+    const next = { ...this.data };
+    if (Array.isArray(patch.musicFolders)) {
+      next.musicFolders = [...new Set(patch.musicFolders.map((p) => String(p).trim()).filter(Boolean).map((p) => path.resolve(p)))];
+    }
+    if (typeof patch.requireToken === 'boolean') next.requireToken = patch.requireToken;
+    if (typeof patch.serverName === 'string' && patch.serverName.trim()) next.serverName = patch.serverName.trim().slice(0, 60);
+    this.data = next;
+    this.save();
+    return this.data;
+  }
+
+  regenerateToken() {
+    this.data.token = crypto.randomBytes(18).toString('base64url');
+    this.save();
+    return this.data.token;
+  }
+
+  save() {
+    writeJsonAtomic(CONFIG_FILE, this.data);
+  }
+
+  // クライアントへ返してよい形
+  publicView() {
+    return {
+      musicFolders: this.data.musicFolders,
+      port: this.data.port,
+      requireToken: this.data.requireToken,
+      serverName: this.data.serverName,
+    };
+  }
+}
+
+export const config = new Config();

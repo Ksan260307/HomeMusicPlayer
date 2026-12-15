@@ -1,0 +1,27 @@
+{
+  "name": "home-music-player",
+  "version": "1.0.0",
+  "description": "iTunes風の使い心地で、スマホからQRコードで操作・再生できるホーム用ミュージックプレイヤー",
+  "type": "module",
+  "main": "server/index.js",
+  "private": true,
+  "scripts": {
+    "start": "node server/index.js",
+    "icons": "node scripts/make-icons.mjs",
+    "shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/create-shortcut.ps1",
+    "test:ui": "node test/ui-check.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "music-metadata": "^13.5.1",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.35.6",
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.0"
+  }
+}
