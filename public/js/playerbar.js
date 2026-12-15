@@ -6,7 +6,7 @@ import { lib } from './library.js';
 import { h, icon, iconButton, fmtTime, throttle, toast } from './util.js';
 import { artEl, VirtualList, showMenu, isMobileLayout } from './ui.js';
 import { trackMenu, deviceIcon, targetLabel } from './actions.js';
-import { go, enc } from './nav.js';
+import { go, enc, pushHash, canGoBack, canGoForward, onNavChange } from './nav.js';
 
 // ------------------------------------------------------------ シークバー
 function seekBar(cls = '') {
@@ -244,8 +244,17 @@ export function buildToolbar({ onSearch, onToggleQueue, onToggleSidebar }) {
     }
   });
   const qrBtn = iconButton('qr', 'スマホで開く（QRコード）', () => go('#/connect'), 'tb-btn');
+  // 画面の戻る / 進む（アプリ風ウィンドウにはブラウザのボタンがないため）
+  const backBtn = iconButton('chevron-left', '戻る (Alt+←)', () => history.back(), 'tb-btn tb-nav-btn');
+  const fwdBtn = iconButton('chevron-right', '進む (Alt+→)', () => history.forward(), 'tb-btn tb-nav-btn');
+  const updateNav = () => {
+    backBtn.disabled = !canGoBack();
+    fwdBtn.disabled = !canGoForward();
+  };
+  onNavChange(updateNav);
+  updateNav();
   const toolbar = h('header#toolbar',
-    h('div.tb-left', menuBtn, h('div.tb-transport', prev, play, next), volWrap),
+    h('div.tb-left', menuBtn, h('div.tb-nav', backBtn, fwdBtn), h('div.tb-transport', prev, play, next), volWrap),
     lcd,
     h('div.tb-right', remoteBadge, deviceBtn, queueBtn, h('label.tb-search', icon('search', 'search-ic'), searchInput), qrBtn),
   );
@@ -465,7 +474,7 @@ export function buildFullPlayer() {
     el.classList.add('open');
     el.setAttribute('aria-hidden', 'false');
     update();
-    if (location.hash !== '#/nowplaying') history.pushState({ fp: 1 }, '', '#/nowplaying');
+    if (location.hash !== '#/nowplaying') pushHash('#/nowplaying');
   };
   const close = (fromPop = false) => {
     if (!el.classList.contains('open')) return;

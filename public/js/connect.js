@@ -34,7 +34,7 @@ class Connection extends Emitter {
     if (this.pendingCtl) {
       params.delete('ctl');
       const qs = params.toString();
-      history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : '') + location.hash);
+      history.replaceState(history.state, '', location.pathname + (qs ? `?${qs}` : '') + location.hash);
     }
     this.sendState = throttle(() => this.send({ type: 'state', state: player.getState() }), 250);
     player.on('state', () => this.sendState());
