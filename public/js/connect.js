@@ -176,6 +176,15 @@ class Connection extends Emitter {
       case 'stat':
         lib.setStat(msg.id, msg.s);
         break;
+      case 'lyrics':
+        this.emit('lyrics', msg.id, msg.summary);
+        break;
+      case 'lyricsJobs':
+        this.emit('lyricsJobs', msg.jobs, msg.counts);
+        break;
+      case 'spotify':
+        this.emit('spotify', msg.state);
+        break;
       default:
         break;
     }

@@ -14,6 +14,9 @@ import { store } from './store.js';
 import { hub } from './hub.js';
 import { lanAddresses, isLoopback, isAllowedHost } from './net.js';
 import { log } from './log.js';
+import { lyrics } from './lyrics/service.js';
+import { ai, PRIORITY } from './ai.js';
+import { spotify } from './spotify.js';
 
 const APP_ID = 'HomeMusicPlayer';
 const COOKIE = 'hmp_k';
@@ -359,7 +362,10 @@ async function handleApi(req, res, url, info) {
         if (!fs.existsSync(path.resolve(String(f)))) throw httpError(400, `フォルダが見つかりません: ${f}`);
       }
     }
+    const spBefore = config.get('spotify')?.clientId || '';
     config.update(body);
+    // Client ID を変えたら、以前のアプリでのログインは使えないので消す
+    if ((config.get('spotify')?.clientId || '') !== spBefore) spotify.logout();
     if (JSON.stringify(config.get('musicFolders')) !== before) {
       library.setFolders(config.get('musicFolders')).catch((e) => log('scan error', e));
     }
@@ -378,6 +384,44 @@ async function handleApi(req, res, url, info) {
     config.regenerateToken();
     return sendJson(req, res, 200, { ok: true });
   }
+  // ---------------------------------------------------------------- 歌詞
+  if (p === '/api/lyrics' && method === 'GET') {
+    const filter = url.searchParams.get('filter');
+    return sendJson(req, res, 200, { counts: lyrics.counts(), jobs: lyrics.jobs(), items: filter ? lyrics.list(filter) : [] });
+  }
+  if (p === '/api/lyrics/batch' && method === 'POST') {
+    hostOnly();
+    const { action } = await readBody(req);
+    if (action === 'start') lyrics.startBatch();
+    else if (action === 'stop') lyrics.stopBatch();
+    else if (action === 'ai-start') lyrics.startAiBatch();
+    else if (action === 'ai-stop') lyrics.stopAiBatch();
+    else throw httpError(400, 'unknown action');
+    return sendJson(req, res, 200, lyrics.jobs());
+  }
+  if ((m = /^\/api\/lyrics\/([\w-]+)$/.exec(p))) {
+    if (!library.getTrack(m[1])) throw httpError(404, '曲が見つかりません');
+    if (method === 'GET') {
+      const prio = url.searchParams.get('prefetch') ? PRIORITY.prefetch : PRIORITY.playing;
+      const rec = lyrics.get(m[1], { ensure: url.searchParams.get('ensure') !== '0', prio });
+      return sendJson(req, res, 200, { lyrics: rec, queued: !rec || lyrics.queue.some((q) => q.id === m[1]), aiAvailable: ai.available });
+    }
+    if (method === 'PUT') return sendJson(req, res, 200, { lyrics: lyrics.update(m[1], await readBody(req)) });
+  }
+  if ((m = /^\/api\/lyrics\/([\w-]+)\/(refetch|ai|accept|reject)$/.exec(p)) && method === 'POST') {
+    const id = m[1];
+    if (!library.getTrack(id)) throw httpError(404, '曲が見つかりません');
+    const body = await readBody(req);
+    if (m[2] === 'refetch') return sendJson(req, res, 202, lyrics.refetch(id));
+    if (m[2] === 'accept') return sendJson(req, res, 200, { lyrics: lyrics.accept(id, Number(body.index) || 0) });
+    if (m[2] === 'reject') return sendJson(req, res, 200, { lyrics: lyrics.reject(id, Number(body.index) || 0) });
+    if (!ai.available) throw httpError(409, 'AI 解析の環境がありません（README の「AI 解析のセットアップ」を参照）');
+    const task = ['detect', 'transcribe', 'align'].includes(body.task) ? body.task : 'detect';
+    lyrics.runAi(id, task, PRIORITY.user);
+    return sendJson(req, res, 202, { ok: true, lyrics: lyrics.read(id) });
+  }
+  // ---------------------------------------------------------------- Spotify
+  if (p.startsWith('/api/spotify/')) return spotify.handle(req, res, url, info, { sendJson, readBody, httpError, hostOnly });
   if (p === '/api/shutdown' && method === 'POST') {
     hostOnly();
     sendJson(req, res, 200, { ok: true });
@@ -452,14 +496,27 @@ library.on('scanned', ({ changed, version, missingFolders }) => {
 });
 store.on('playlists', (playlists) => hub.broadcast({ type: 'playlists', playlists }));
 store.on('stat', (id, s) => hub.broadcast({ type: 'stat', id, s }));
+lyrics.on('updated', (id, summary) => hub.broadcast({ type: 'lyrics', id, summary }));
+let jobsTimer = null;
+lyrics.on('jobs', () => {
+  // 進み具合の通知は間引いて送る
+  if (jobsTimer) return;
+  jobsTimer = setTimeout(() => {
+    jobsTimer = null;
+    hub.broadcast({ type: 'lyricsJobs', jobs: lyrics.jobs(), counts: lyrics.counts() });
+  }, 700);
+});
+spotify.on('state', (state) => hub.broadcast({ type: 'spotify', state }));
 
 function shutdown() {
   log('サーバーを停止します');
   try {
     store.flush();
+    lyrics.flushIndex();
   } catch {
     /* 無視 */
   }
+  ai.shutdown();
   hub.closeAll();
   server.close();
   setTimeout(() => process.exit(0), 500).unref();
@@ -469,6 +526,8 @@ process.on('SIGTERM', shutdown);
 
 // ---------------------------------------------------------------- 起動
 await library.init(config.get('musicFolders'));
+lyrics.init();
+spotify.init();
 const port = config.get('port');
 server.on('error', (e) => {
   if (e.code === 'EADDRINUSE') {

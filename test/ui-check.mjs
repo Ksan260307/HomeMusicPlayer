@@ -146,6 +146,10 @@ for (const bName of BROWSERS) {
       ['search', `#/search?q=${encodeURIComponent('love')}`],
       ['settings', '#/settings'],
       ['connect', '#/connect'],
+      ['lyrics-edit', `#/lyrics/${encodeURIComponent(ids.tracks[1])}`],
+      ['lyrics-timing', `#/lyrics/${encodeURIComponent(ids.tracks[1])}?tab=timing`],
+      ['lyrics-review', '#/lyrics-review'],
+      ['spotify', '#/spotify'],
     ];
     if (mobile) routes.push(['playlists', '#/playlists']);
     const seen = new Set();
@@ -182,6 +186,13 @@ for (const bName of BROWSERS) {
       await page.screenshot({ path: path.join(OUT, `${bName}-${name}-nowplaying.png`) });
       results.push({ browser: bName, device: name, layout, route: 'nowplaying', issues });
       if (issues.length) failed++;
+      // フル画面プレイヤーの歌詞
+      await page.locator('.fp-foot .fp-foot-btn').first().click();
+      await page.waitForTimeout(800);
+      issues = await page.evaluate(inspect);
+      await page.screenshot({ path: path.join(OUT, `${bName}-${name}-np-lyrics.png`) });
+      results.push({ browser: bName, device: name, layout, route: 'np-lyrics', issues });
+      if (issues.length) failed++;
     } else {
       await page.locator('.trow').nth(2).click({ button: 'right' });
       await page.waitForTimeout(300);
@@ -196,6 +207,12 @@ for (const bName of BROWSERS) {
       await page.screenshot({ path: path.join(OUT, `${bName}-${name}-queue.png`) });
       results.push({ browser: bName, device: name, layout, route: 'queue', issues: qIssues });
       if (qIssues.length) failed++;
+      await page.locator('.tb-lyrics').click();
+      await page.waitForTimeout(800);
+      const lIssues = await page.evaluate(inspect);
+      await page.screenshot({ path: path.join(OUT, `${bName}-${name}-lyrics.png`) });
+      results.push({ browser: bName, device: name, layout, route: 'lyrics-panel', issues: lIssues });
+      if (lIssues.length) failed++;
     }
     if (errors.length) {
       results.push({ browser: bName, device: name, layout, route: '(console)', issues: [...new Set(errors)] });

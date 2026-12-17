@@ -1,0 +1,5 @@
+# AI 解析（歌詞の書き起こし・タイミング合わせ・ボーカル判定）用
+# torch は CPU 版を別途インストールします（scripts/setup-ai.ps1 を参照）
+faster-whisper>=1.1
+pykakasi>=2.3
+panns-inference==0.1.1

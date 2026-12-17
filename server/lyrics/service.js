@@ -1,0 +1,633 @@
+// 歌詞サービス: 取得 → 照合 → 採用 / 要確認、AI 解析、手修正、保存
+import fs from 'node:fs';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { DATA_DIR, config, writeJsonAtomic } from '../config.js';
+import { library } from '../library.js';
+import { log } from '../log.js';
+import { ai, PRIORITY } from '../ai.js';
+import { fromLocalFiles, fromLrclib, fromVocadb, fromUtanet, fromJlyric } from './sources.js';
+import {
+  normKey, cleanTitle, primaryArtist, parseFileName, videoIds, isInstrumentalTitle, hasVocalHint, hasInstHint,
+  isSoundtrackAlbum, looksVocaloid, plainToLines,
+} from './text.js';
+
+const DIR = path.join(DATA_DIR, 'lyrics');
+const INDEX_FILE = path.join(DIR, 'index.json');
+fs.mkdirSync(DIR, { recursive: true });
+
+const ACCEPT = 70; // これ以上なら自動で採用
+const REVIEW = 25; // これ以上なら「要確認」に候補として残す
+const UNKNOWN_ARTISTS = /^(?:unknown(?: artist)?|不明なアーティスト|various artists?|va|v\.a\.|オムニバス)$/i;
+
+const fileOf = (id) => path.join(DIR, `${id}.json`);
+
+/** 照合の点数 */
+export function scoreCandidate(info, c) {
+  let score = 0;
+  const reasons = [];
+  if (c.trusted) return { score: 200, reasons: ['曲ファイルの歌詞'] };
+  const tA = normKey(info.title);
+  const tB = normKey(cleanTitle(c.title || ''));
+  if (tA && tA === tB) {
+    score += 50;
+    reasons.push('曲名が一致');
+  } else if (tA && tB && Math.min(tA.length, tB.length) >= 3 && (tA.includes(tB) || tB.includes(tA))) {
+    score += 25;
+    reasons.push('曲名がほぼ一致');
+  } else {
+    score -= 40;
+    reasons.push('曲名が違う');
+  }
+  if (info.artist) {
+    const aA = normKey(info.artist);
+    const aB = normKey(c.artist || '');
+    const pB = normKey(primaryArtist(c.artist || ''));
+    if (aB && (aA === aB || aA === pB || aB.includes(aA) || (pB && aA.includes(pB)))) {
+      score += 30;
+      reasons.push('歌手が一致');
+    } else if (aB) {
+      score -= 25;
+      reasons.push('歌手が違う');
+    }
+  }
+  if (c.duration && info.duration) {
+    const diff = Math.abs(c.duration - info.duration);
+    if (diff <= 3) {
+      score += 25;
+      reasons.push('長さが一致');
+    } else if (diff <= 8) score += 8;
+    else if (diff > 20) {
+      score -= 30;
+      reasons.push(`長さが違う（${Math.round(diff)} 秒差）`);
+    }
+  }
+  if (c.byVideoId) {
+    score += 60;
+    reasons.push('動画 ID で特定');
+  }
+  return { score, reasons };
+}
+
+/** 照合に使う曲の情報（タグがなければファイル名から） */
+export function searchInfo(track) {
+  const file = parseFileName(track.path);
+  const baseName = path.basename(track.path, path.extname(track.path));
+  let rawTitle = track.t || file.title;
+  let artist = [track.a, track.aa].find((a) => a && !UNKNOWN_ARTISTS.test(a.trim())) || '';
+  if (!artist && file.artist && normKey(rawTitle) === normKey(baseName)) {
+    rawTitle = file.title;
+    artist = file.artist;
+  }
+  const album = library.getAlbum(track.alId)?.title || track.al || '';
+  return {
+    rawTitle,
+    title: cleanTitle(rawTitle),
+    artist: primaryArtist(artist),
+    fullArtist: artist,
+    album,
+    genre: track.g || '',
+    duration: track.d || 0,
+    videoIds: videoIds(track.path, track.t),
+    vocaloid: looksVocaloid(track.a, track.aa, track.t, album, track.g, baseName),
+    soundtrack: isSoundtrackAlbum({ album, genre: track.g }),
+  };
+}
+
+function summarize(rec) {
+  return { s: rec.status, k: rec.kind, src: rec.source || null, lk: rec.locked ? 1 : 0, ai: rec.ai?.state || null, tm: rec.timing || null };
+}
+
+function sanitizeLines(lines) {
+  if (!Array.isArray(lines)) return [];
+  return lines.slice(0, 2000).map((l) => ({
+    t: Number.isFinite(Number(l?.t)) && l?.t !== null && l?.t !== '' ? Math.max(0, Math.round(Number(l.t) * 100) / 100) : null,
+    text: String(l?.text ?? '').slice(0, 500),
+  }));
+}
+
+const statusFromLines = (lines) => {
+  const real = lines.filter((l) => l.text.trim());
+  if (!real.length) return 'none';
+  return real.every((l) => l.t != null) ? 'synced' : 'plain';
+};
+
+class LyricsService extends EventEmitter {
+  constructor() {
+    super();
+    this.index = new Map();
+    this.queue = []; // { id, prio, force }
+    this.busy = false;
+    this.batch = { running: false, done: 0, total: 0 };
+    this.aiBatch = { running: false, done: 0, total: 0 };
+    this.indexTimer = null;
+  }
+
+  init() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8'));
+      for (const [id, s] of Object.entries(raw)) this.index.set(id, s);
+    } catch {
+      // 索引が無い・壊れているときは個別ファイルから作り直す
+      for (const f of fs.readdirSync(DIR)) {
+        if (!f.endsWith('.json') || f === 'index.json') continue;
+        try {
+          const rec = JSON.parse(fs.readFileSync(path.join(DIR, f), 'utf8'));
+          this.index.set(rec.id, summarize(rec));
+        } catch {
+          /* 無視 */
+        }
+      }
+    }
+    // 前回の途中で止まった AI の状態を戻す
+    for (const [id, s] of this.index) {
+      if (s.ai === 'queued' || s.ai === 'running') {
+        const rec = this.read(id);
+        if (rec) {
+          rec.ai = null;
+          this.write(rec, { silent: true });
+        }
+      }
+    }
+  }
+
+  read(id) {
+    try {
+      return JSON.parse(fs.readFileSync(fileOf(id), 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  write(rec, { silent = false } = {}) {
+    rec.updatedAt = Date.now();
+    writeJsonAtomic(fileOf(rec.id), rec);
+    this.index.set(rec.id, summarize(rec));
+    clearTimeout(this.indexTimer);
+    this.indexTimer = setTimeout(() => this.flushIndex(), 1500);
+    if (!silent) this.emit('updated', rec.id, this.index.get(rec.id));
+    return rec;
+  }
+
+  flushIndex() {
+    clearTimeout(this.indexTimer);
+    try {
+      writeJsonAtomic(INDEX_FILE, Object.fromEntries(this.index));
+    } catch (e) {
+      log('歌詞の索引の保存に失敗', e.message);
+    }
+  }
+
+  blank(id) {
+    const t = library.getTrack(id);
+    return { v: 1, id, title: t?.t || '', artist: t?.a || '', status: 'none', kind: 'unknown', kindBy: null, lines: [], source: null, timing: null, locked: false, candidates: [], ai: null };
+  }
+
+  /** 画面から: 歌詞を返す（無ければ取得を予約） */
+  get(id, { ensure = false, prio = PRIORITY.user } = {}) {
+    const rec = this.read(id);
+    if (ensure) this.ensure(id, prio, rec);
+    return rec;
+  }
+
+  /** 必要なら取得・AI 解析を予約する */
+  ensure(id, prio = PRIORITY.user, rec = this.read(id)) {
+    if (!library.getTrack(id)) return;
+    if (!rec || rec.status === 'error') return this.enqueue(id, prio);
+    if (!config.lyrics.aiAuto || !ai.available || rec.locked || rec.ai?.state === 'failed') return;
+    if (rec.status === 'plain' && rec.timing == null) this.runAi(id, 'align', prio);
+    else if (rec.status === 'none' && rec.kind !== 'inst' && rec.kind !== 'novox' && !rec.ai) this.runAi(id, 'detect', prio);
+  }
+
+  enqueue(id, prio = PRIORITY.batch, force = false) {
+    const j = this.queue.find((q) => q.id === id);
+    if (j) {
+      j.prio = Math.max(j.prio, prio);
+      j.force = j.force || force;
+    } else this.queue.push({ id, prio, force, at: Date.now() });
+    setImmediate(() => this.pump());
+  }
+
+  async pump() {
+    if (this.busy || !this.queue.length) return;
+    this.busy = true;
+    try {
+      while (this.queue.length) {
+        this.queue.sort((a, b) => b.prio - a.prio || a.at - b.at);
+        const job = this.queue.shift();
+        try {
+          await this.fetchFor(job.id, { force: job.force, prio: job.prio });
+        } catch (e) {
+          log('歌詞の取得に失敗', job.id, e.message);
+          const rec = this.read(job.id) || this.blank(job.id);
+          if (rec.status === 'none' && !rec.lines.length) {
+            rec.status = 'error';
+            rec.error = e.message;
+            rec.checkedAt = Date.now();
+            this.write(rec);
+          }
+        }
+        if (job.prio === PRIORITY.batch && this.batch.running) {
+          this.batch.done++;
+          this.emitJobs();
+        }
+      }
+    } finally {
+      this.busy = false;
+      if (this.batch.running && !this.queue.some((q) => q.prio === PRIORITY.batch)) {
+        this.batch.running = false;
+        this.emitJobs();
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- 取得の本体
+  async fetchFor(id, { force = false, prio = PRIORITY.batch } = {}) {
+    const track = library.getTrack(id);
+    if (!track) return null;
+    const prev = this.read(id);
+    if (prev?.locked && !force) return prev;
+    const rec = prev && !force ? prev : { ...this.blank(id), kind: prev?.kind || 'unknown', kindBy: prev?.kindBy || null, locked: false };
+    if (prev?.kindBy === 'manual') {
+      rec.kind = prev.kind;
+      rec.kindBy = 'manual';
+    }
+    const info = searchInfo(track);
+    rec.checkedAt = Date.now();
+    rec.error = null;
+    rec.candidates = [];
+
+    // 歌詞なしと手で決めた曲・曲名でインストとわかる曲
+    if (rec.kindBy === 'manual' && rec.kind !== 'vocal') return this.write({ ...rec, status: 'inst', lines: [] });
+    if (rec.kindBy !== 'manual' && isInstrumentalTitle(info.rawTitle)) {
+      return this.write({ ...rec, status: 'inst', kind: 'inst', kindBy: 'title', lines: [], source: null });
+    }
+
+    // 1) 曲ファイルの .lrc / 埋め込み歌詞
+    const local = await fromLocalFiles(track);
+    if (local.length) {
+      const best = local.find((c) => c.synced) || local[0];
+      return this.adopt(rec, best, { score: 200, reasons: ['曲ファイルの歌詞'] }, prio);
+    }
+
+    // 2) ネット（ボカロらしい曲は VocaDB を先に）
+    const src = config.lyrics.sources;
+    const order = info.vocaloid || info.videoIds.length ? ['vocadb', 'lrclib', 'utanet', 'jlyric'] : ['lrclib', 'utanet', 'jlyric', 'vocadb'];
+    const fns = { lrclib: fromLrclib, vocadb: fromVocadb, utanet: fromUtanet, jlyric: fromJlyric };
+    const found = [];
+    const errors = [];
+    if (info.title) {
+      for (const name of order) {
+        if (!src[name]) continue;
+        // VocaDB はボカロらしくない曲では最後の手段（見つかっていなければ）
+        if (name === 'vocadb' && !info.vocaloid && !info.videoIds.length && found.some((c) => c.score >= REVIEW)) continue;
+        // 時刻つきの歌詞は LRCLIB と曲ファイルだけ。十分な候補があれば残りのサイトは見に行かない
+        const good = found.filter((c) => c.score >= ACCEPT && (c.lines.length || c.instrumental));
+        if (good.some((c) => c.synced || c.instrumental)) break;
+        if (good.length && name !== 'lrclib') break;
+        try {
+          const list = await fns[name](info);
+          for (const c of list) found.push({ ...c, ...scoreCandidate(info, c) });
+        } catch (e) {
+          if (!e.blocked) errors.push(`${name}: ${e.message}`);
+        }
+      }
+    }
+
+    const usable = found.filter((c) => c.lines.length || c.instrumental).sort((a, b) => b.score - a.score || Number(!!b.synced) - Number(!!a.synced));
+    const accepted = usable.filter((c) => c.score >= ACCEPT);
+    const best = accepted.find((c) => c.synced || c.instrumental) || accepted[0];
+    if (best) {
+      if (best.instrumental && rec.kindBy !== 'manual') {
+        return this.write({ ...rec, status: 'inst', kind: 'inst', kindBy: 'lrclib', lines: [], source: 'lrclib', sourceUrl: best.url });
+      }
+      if (!best.instrumental) return this.adopt(rec, best, best, prio, usable.filter((c) => c !== best).slice(0, 3));
+    }
+    const review = usable.filter((c) => c.score >= REVIEW && !c.instrumental).slice(0, 4);
+    if (review.length) {
+      rec.status = 'review';
+      rec.candidates = review.map(stripCandidate);
+      rec.error = errors.join(' / ') || null;
+      return this.write(rec);
+    }
+    if (errors.length && !found.length) throw new Error(errors.join(' / '));
+    rec.status = 'none';
+    rec.lines = [];
+    // 見つからなかった: AI でボーカル判定 → 歌ものなら書き起こし
+    this.write(rec);
+    if (ai.available && config.lyrics.aiAuto && prio >= PRIORITY.prefetch && rec.kind !== 'inst' && rec.kind !== 'novox') this.runAi(id, 'detect', prio);
+    return rec;
+  }
+
+  /** 候補を採用する */
+  adopt(rec, c, scored, prio, others = []) {
+    rec.lines = c.lines.map((l) => ({ t: l.t ?? null, text: l.text }));
+    rec.status = statusFromLines(rec.lines);
+    rec.source = c.source;
+    rec.sourceUrl = c.url || null;
+    rec.sourceTitle = c.title || null;
+    rec.sourceArtist = c.artist || null;
+    rec.score = scored.score;
+    rec.reasons = scored.reasons;
+    rec.timing = rec.status === 'synced' ? 'source' : null;
+    rec.candidates = others.map(stripCandidate);
+    if (rec.kindBy !== 'manual') {
+      rec.kind = 'vocal';
+      rec.kindBy = 'lyrics';
+    }
+    rec.ai = null;
+    this.write(rec);
+    if (rec.status === 'plain' && ai.available && config.lyrics.aiAuto && prio >= PRIORITY.prefetch) this.runAi(rec.id, 'align', prio);
+    return rec;
+  }
+
+  // ---------------------------------------------------------------- AI
+  /** AI 解析を予約して、終わったら結果を反映する */
+  runAi(id, task, prio = PRIORITY.user) {
+    const track = library.getTrack(id);
+    if (!track || !ai.available) return null;
+    if (ai.isQueued(id, task)) {
+      ai.enqueue(task, id, this.aiArgs(task, track, this.read(id)), prio).catch(() => {});
+      return null;
+    }
+    const rec = this.read(id) || this.blank(id);
+    const args = this.aiArgs(task, track, rec);
+    if (!args) return null;
+    rec.ai = { state: 'queued', task, at: Date.now() };
+    this.write(rec);
+    const onStart = (st) => {
+      if (st.running?.id === id && st.running.task === task) {
+        const r = this.read(id);
+        if (r && r.ai?.state === 'queued') {
+          r.ai = { ...r.ai, state: 'running' };
+          this.write(r);
+        }
+      }
+    };
+    ai.on('status', onStart);
+    return ai
+      .enqueue(task, id, args, prio)
+      .then((result) => this.applyAi(id, task, result, prio))
+      .catch((e) => {
+        const r = this.read(id);
+        if (!r) return;
+        r.ai = e.cancelled ? null : { state: 'failed', task, error: e.message, at: Date.now() };
+        this.write(r);
+      })
+      .finally(() => ai.off('status', onStart));
+  }
+
+  aiArgs(task, track, rec) {
+    if (task === 'detect') return { path: track.path };
+    if (task === 'transcribe') return { path: track.path, title: track.t, artist: track.a };
+    if (task === 'align') {
+      if (!rec?.lines?.length) return null;
+      return { path: track.path, lines: rec.lines.map((l) => l.text) };
+    }
+    return null;
+  }
+
+  /** ボーカル判定の結果 → 歌もの / 声だけ / インスト / 不明（要確認）
+   *  ワーカーの判定を基本に、アルバムや曲名の手がかりで迷う曲は「不明」にして人に確認してもらう */
+  classify(track, det) {
+    const info = searchInfo(track);
+    const chars = det.probe?.chars ?? 0;
+    const vocalHint = hasVocalHint(track.t, track.a);
+    const instHint = hasInstHint(track.t);
+    let kind = det.verdict || 'unknown';
+    // サントラ・BGM らしい曲で、聞き取れた言葉が少ないものは断定しない
+    if (kind === 'vocal' && (info.soundtrack || instHint) && chars < 30 && !vocalHint) kind = 'unknown';
+    // 主題歌・feat. など歌ものらしい曲名なのに歌が見つからないもの
+    if ((kind === 'inst' || kind === 'novox') && vocalHint && (det.voiceMax ?? 0) >= 0.08) kind = 'unknown';
+    return { kind, score: det.voiceMax ?? 0 };
+  }
+
+  applyAi(id, task, result, prio) {
+    const track = library.getTrack(id);
+    const rec = this.read(id) || this.blank(id);
+    rec.ai = { state: 'done', task, at: Date.now() };
+    if (task === 'detect') {
+      rec.detect = result;
+      if (rec.kindBy !== 'manual' && rec.kindBy !== 'lyrics') {
+        const c = this.classify(track, result);
+        rec.kind = c.kind;
+        rec.kindBy = 'ai';
+        rec.kindScore = Math.round(c.score * 100) / 100;
+      }
+      if (rec.kind === 'inst' || rec.kind === 'novox') rec.status = rec.lines.length ? rec.status : 'inst';
+      this.write(rec);
+      if (rec.kind === 'vocal' && !rec.lines.length && !rec.locked) this.runAi(id, 'transcribe', prio);
+      return;
+    }
+    if (task === 'transcribe') {
+      if (rec.locked) return this.write(rec);
+      const lines = sanitizeLines(result.lines || []).filter((l) => l.text.trim());
+      if (lines.length >= 2) {
+        rec.lines = lines;
+        rec.status = 'synced';
+        rec.source = 'ai';
+        rec.sourceUrl = null;
+        rec.timing = 'ai';
+        rec.language = result.language || null;
+        rec.aiModel = result.model || null;
+      } else if (rec.kindBy === 'ai') {
+        // 聞き取れる言葉がほとんどない → 声だけの曲として扱う
+        rec.kind = 'novox';
+        rec.status = 'inst';
+      }
+      return this.write(rec);
+    }
+    if (task === 'align') {
+      if (rec.locked || !rec.lines.length) return this.write(rec);
+      const times = result.times || [];
+      if (times.length === rec.lines.length) {
+        rec.lines = rec.lines.map((l, i) => ({ ...l, t: times[i] != null ? Math.round(times[i] * 100) / 100 : null }));
+        rec.status = statusFromLines(rec.lines);
+        rec.timing = 'ai';
+        rec.timingScore = result.coverage ?? null;
+        rec.aiModel = result.model || null;
+      }
+      return this.write(rec);
+    }
+    return this.write(rec);
+  }
+
+  // ---------------------------------------------------------------- 手修正・確認
+  update(id, body) {
+    if (!library.getTrack(id)) throw Object.assign(new Error('曲が見つかりません'), { status: 404 });
+    const rec = this.read(id) || this.blank(id);
+    if (body.lines !== undefined) {
+      rec.lines = sanitizeLines(body.lines);
+      rec.status = statusFromLines(rec.lines);
+      if (!rec.source || body.source === 'manual') rec.source = 'manual';
+      rec.edited = true;
+      if (body.timingEdited) rec.timing = rec.status === 'synced' ? 'manual' : null;
+      else if (rec.status !== 'synced') rec.timing = null;
+      rec.candidates = [];
+      if (rec.lines.length && rec.kindBy !== 'manual') {
+        rec.kind = 'vocal';
+        rec.kindBy = 'lyrics';
+      }
+    }
+    if (typeof body.text === 'string') {
+      // 本文だけ直したとき: 行数が同じなら時刻をそのまま引き継ぐ
+      const next = plainToLines(body.text);
+      const keep = next.length === rec.lines.length;
+      rec.lines = next.map((l, i) => ({ t: keep ? rec.lines[i].t : null, text: l.text }));
+      rec.status = statusFromLines(rec.lines);
+      if (!keep) rec.timing = null;
+      rec.edited = true;
+      if (!rec.source) rec.source = 'manual';
+      rec.candidates = [];
+    }
+    if (['vocal', 'novox', 'inst'].includes(body.kind)) {
+      rec.kind = body.kind;
+      rec.kindBy = 'manual';
+      if (body.kind !== 'vocal') rec.status = 'inst';
+      else rec.status = statusFromLines(rec.lines);
+    }
+    if (typeof body.locked === 'boolean') rec.locked = body.locked;
+    rec.ai = rec.ai?.state === 'failed' ? null : rec.ai;
+    this.write(rec);
+    if (body.kind === 'vocal' && !rec.lines.length && !rec.locked) this.enqueue(id, PRIORITY.user, true);
+    return rec;
+  }
+
+  accept(id, index) {
+    const rec = this.read(id);
+    const c = rec?.candidates?.[index];
+    if (!c) throw Object.assign(new Error('候補がありません'), { status: 404 });
+    const others = rec.candidates.filter((_, i) => i !== index);
+    return this.adopt(rec, c, { score: c.score, reasons: [...(c.reasons || []), '手動で採用'] }, PRIORITY.user, others);
+  }
+
+  reject(id, index) {
+    const rec = this.read(id);
+    if (!rec?.candidates?.[index]) throw Object.assign(new Error('候補がありません'), { status: 404 });
+    rec.candidates.splice(index, 1);
+    if (rec.status === 'review' && !rec.candidates.length) {
+      rec.status = 'none';
+      this.write(rec);
+      if (ai.available && rec.kind !== 'inst' && rec.kind !== 'novox') this.runAi(id, 'detect', PRIORITY.user);
+      return rec;
+    }
+    return this.write(rec);
+  }
+
+  refetch(id) {
+    const rec = this.read(id);
+    if (rec?.locked) throw Object.assign(new Error('保護されています。保護を外してから取得し直してください'), { status: 409 });
+    this.enqueue(id, PRIORITY.user, true);
+    return { ok: true };
+  }
+
+  // ---------------------------------------------------------------- 一覧・まとめて処理
+  counts() {
+    const c = { synced: 0, plain: 0, inst: 0, none: 0, review: 0, error: 0, unknown: 0, unchecked: 0 };
+    for (const id of library.tracks.keys()) {
+      const s = this.index.get(id);
+      if (!s) c.unchecked++;
+      else {
+        c[s.s] = (c[s.s] || 0) + 1;
+        if (s.k === 'unknown' && s.s === 'none') c.unknown++;
+      }
+    }
+    return c;
+  }
+
+  list(filter) {
+    const out = [];
+    for (const id of library.tracks.keys()) {
+      const s = this.index.get(id);
+      if (!s) continue;
+      const hit =
+        filter === 'review' ? s.s === 'review'
+          : filter === 'unknown' ? s.s === 'none' && s.k === 'unknown' && s.ai === 'done'
+            : filter === 'none' ? s.s === 'none' || s.s === 'error'
+              : filter === 'plain' ? s.s === 'plain'
+                : filter === 'ai' ? s.src === 'ai' || s.tm === 'ai'
+                  : filter === 'inst' ? s.s === 'inst'
+                    : false;
+      if (!hit) continue;
+      const rec = filter === 'review' || filter === 'unknown' ? this.read(id) : null;
+      const t = library.getTrack(id);
+      out.push({
+        id,
+        status: s.s,
+        kind: s.k,
+        source: s.src,
+        ai: s.ai,
+        folder: path.basename(t.dir),
+        kindScore: rec?.kindScore ?? null,
+        error: rec?.error || null,
+        candidates: (rec?.candidates || []).map((c) => ({ source: c.source, title: c.title, artist: c.artist, url: c.url, score: c.score, reasons: c.reasons, synced: c.synced, preview: c.lines.slice(0, 8).map((l) => l.text).filter(Boolean).slice(0, 4) })),
+      });
+      if (out.length >= 2000) break;
+    }
+    return out;
+  }
+
+  startBatch() {
+    let n = 0;
+    for (const id of library.tracks.keys()) {
+      const s = this.index.get(id);
+      if (!s || s.s === 'error') {
+        this.enqueue(id, PRIORITY.batch);
+        n++;
+      }
+    }
+    this.batch = { running: n > 0, done: 0, total: n };
+    this.emitJobs();
+    return this.batch;
+  }
+
+  stopBatch() {
+    this.queue = this.queue.filter((q) => q.prio > PRIORITY.batch);
+    this.batch.running = false;
+    this.emitJobs();
+    return this.batch;
+  }
+
+  startAiBatch() {
+    if (!ai.available) throw Object.assign(new Error('AI 解析の環境がありません'), { status: 409 });
+    let n = 0;
+    for (const id of library.tracks.keys()) {
+      const s = this.index.get(id);
+      if (!s || s.lk || s.ai === 'queued' || s.ai === 'running' || s.ai === 'failed') continue;
+      if (s.s === 'plain' && !s.tm) {
+        this.runAi(id, 'align', PRIORITY.batch);
+        n++;
+      } else if ((s.s === 'none' || s.s === 'error') && s.k !== 'inst' && s.k !== 'novox' && s.ai !== 'done') {
+        this.runAi(id, 'detect', PRIORITY.batch);
+        n++;
+      }
+    }
+    this.aiBatch = { running: n > 0, total: n };
+    this.emitJobs();
+    return this.aiBatch;
+  }
+
+  stopAiBatch() {
+    ai.clear(PRIORITY.prefetch);
+    this.aiBatch.running = false;
+    this.emitJobs();
+  }
+
+  jobs() {
+    return { batch: this.batch, aiBatch: this.aiBatch, queue: this.queue.length, ai: ai.status() };
+  }
+
+  emitJobs() {
+    this.emit('jobs', this.jobs());
+  }
+}
+
+function stripCandidate(c) {
+  return {
+    source: c.source, title: c.title || '', artist: c.artist || '', url: c.url || null, duration: c.duration || null,
+    score: c.score, reasons: c.reasons || [], synced: !!c.synced, lines: c.lines.slice(0, 1500),
+  };
+}
+
+export const lyrics = new LyricsService();
+ai.on('status', () => lyrics.emitJobs());
