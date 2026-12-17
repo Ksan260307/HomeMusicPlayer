@@ -7,7 +7,7 @@ import { library } from '../library.js';
 import { log } from '../log.js';
 import { ai, PRIORITY } from '../ai.js';
 import { keepAwake } from '../keepawake.js';
-import { syncLrcFile } from './lrcfile.js';
+import { syncLrcFile, removeStaleLrc } from './lrcfile.js';
 import { fromLocalFiles, fromLrclib, fromVocadb, fromUtanet, fromJlyric } from './sources.js';
 import {
   normKey, cleanTitle, primaryArtist, parseFileName, videoIds, isInstrumentalTitle, hasVocalHint, hasInstHint,
@@ -96,6 +96,17 @@ export function searchInfo(track) {
     soundtrack: isSoundtrackAlbum({ album, genre: track.g }),
     instArrange: isInstArrangement(album, path.basename(track.dir || path.dirname(track.path))),
   };
+}
+
+/** 歌詞の記録の手間のかかり具合（同じ曲に 2 つあるとき、大きいほうを残す） */
+export function recordWorth(r) {
+  if (!r) return -1;
+  return (
+    (r.locked || r.edited || r.kindBy === 'manual' ? 1000 : 0) +
+    ({ synced: 400, plain: 300, inst: 200, review: 100 }[r.status] || 0) +
+    (r.timing === 'ai' || r.timing === 'manual' || r.source === 'ai' ? 50 : 0) +
+    (r.ai?.state === 'done' || r.detect ? 10 : 0)
+  );
 }
 
 function summarize(rec) {
@@ -221,6 +232,83 @@ class LyricsService extends EventEmitter {
   blank(id) {
     const t = library.getTrack(id);
     return { v: 1, id, title: t?.t || '', artist: t?.a || '', status: 'none', kind: 'unknown', kindBy: null, lines: [], source: null, timing: null, locked: false, candidates: [], ai: null };
+  }
+
+  /** 記録を消す（名前の変更で別の曲へ引き継いだあと） */
+  drop(id) {
+    try {
+      fs.unlinkSync(fileOf(id));
+    } catch {
+      /* 無い */
+    }
+    if (this.index.delete(id)) {
+      clearTimeout(this.indexTimer);
+      this.indexTimer = setTimeout(() => this.flushIndex(), 1500);
+    }
+  }
+
+  /**
+   * 曲ファイルの名前の変更・移動・追加・削除に合わせる
+   *   名前を変えた曲は、前の名前で見つけた歌詞・AI 解析の結果をそのまま引き継ぐ
+   */
+  onLibraryChanges({ moves = [], gone = [], fresh = [] }) {
+    const toOf = new Map(moves.map((m) => [m.from.id, m.to.id]));
+    // 前の名前のまま待っている AI 解析は取り消す（新しい名前で必要なら予約し直す）
+    ai.drop(new Set(gone.map((t) => t.id)));
+    let moved = 0;
+    const reAi = [];
+    for (const { from, to } of moves) {
+      const old = this.read(from.id);
+      if (!old) continue;
+      const cur = this.read(to.id);
+      if (recordWorth(old) > recordWorth(cur)) {
+        const rec = { ...old, id: to.id };
+        const st = rec.ai?.state;
+        if (st === 'queued' || st === 'running') reAi.push([to.id, rec.ai.task]);
+        if (st === 'queued' || st === 'running' || /FileNotFound|No such file/.test(rec.ai?.error || '')) rec.ai = null;
+        this.write(rec, { silent: true });
+        moved++;
+      }
+      this.drop(from.id);
+    }
+    // ネット検索の順番待ちも新しい名前へ（引き継いだ歌詞があれば探さない）
+    if (toOf.size) {
+      this.queue = this.queue.filter((q) => {
+        const to = toOf.get(q.id);
+        if (!to) return true;
+        if (!this.index.has(to) && !this.queue.some((x) => x.id === to)) {
+          q.id = to;
+          return true;
+        }
+        if (q.prio === PRIORITY.batch && this.batch.running) this.batch.done++;
+        return false;
+      });
+    }
+    // まとめて処理の途中で増えた曲（名前を変えた曲も含む）は、続けて探す
+    if (this.batch.running) {
+      const queued = new Set(this.queue.map((q) => q.id));
+      let n = 0;
+      for (const t of fresh) {
+        if (this.index.has(t.id) || queued.has(t.id)) continue;
+        this.enqueue(t.id, PRIORITY.batch);
+        n++;
+      }
+      this.batch.total += n;
+    }
+    for (const [id, task] of reAi) {
+      const prio = this.aiPrio(PRIORITY.batch);
+      if (prio != null) this.runAi(id, task, prio);
+    }
+    // 前の名前の .lrc を片づけ、戻ってきた曲の .lrc を書き直す
+    if (config.lyrics.writeLrc) {
+      for (const t of gone) {
+        this.lrcChain = this.lrcChain.then(() => removeStaleLrc(t.path)).catch((e) => log('.lrc を片づけられません', t.path, e.message));
+      }
+      const movedTo = new Set(toOf.values());
+      for (const t of fresh) if (!movedTo.has(t.id) && this.index.get(t.id)?.s === 'synced') this.queueLrc(t.id);
+    }
+    if (moved) log(`ファイル名の変更・移動に合わせて歌詞を引き継ぎました: ${moved} 曲`);
+    this.emitJobs();
   }
 
   /** 画面から: 歌詞を返す（無ければ取得を予約） */
@@ -472,6 +560,8 @@ class LyricsService extends EventEmitter {
 
   applyAi(id, task, result, prio) {
     const track = library.getTrack(id);
+    // 解析中に曲ファイルの名前が変わった・消えた（新しい名前の曲は解析し直す）
+    if (!track) return null;
     const rec = this.read(id) || this.blank(id);
     rec.ai = { state: 'done', task, at: Date.now() };
     if (task === 'detect') {

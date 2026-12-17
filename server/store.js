@@ -72,6 +72,33 @@ class Store extends EventEmitter {
     return before !== this.playlists.length;
   }
 
+  /** 曲ファイルの名前の変更・移動に合わせて、再生回数・お気に入り・プレイリストの曲を引き継ぐ */
+  moveTracks(moves) {
+    const toOf = new Map(moves.map((m) => [m.from.id, m.to.id]));
+    let statsChanged = false;
+    for (const [from, to] of toOf) {
+      const s = this.stats[from];
+      if (!s) continue;
+      const d = this.stats[to] || {};
+      const merged = { ...d, ...s };
+      if (s.pc || d.pc) merged.pc = (s.pc || 0) + (d.pc || 0);
+      if (s.lp || d.lp) merged.lp = Math.max(s.lp || 0, d.lp || 0);
+      if (s.fav || d.fav) merged.fav = 1;
+      this.stats[to] = merged;
+      delete this.stats[from];
+      statsChanged = true;
+      this.emit('stat', to, merged);
+    }
+    if (statsChanged) this.saveStatsSoon();
+    let listsChanged = false;
+    for (const pl of this.playlists) {
+      if (!pl.trackIds.some((id) => toOf.has(id))) continue;
+      pl.trackIds = pl.trackIds.map((id) => toOf.get(id) || id);
+      listsChanged = true;
+    }
+    if (listsChanged) this.savePlaylists();
+  }
+
   played(trackId) {
     const s = this.stats[trackId] || (this.stats[trackId] = {});
     s.pc = (s.pc || 0) + 1;

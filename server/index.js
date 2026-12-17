@@ -494,6 +494,11 @@ server.on('upgrade', (req, socket, head) => {
 
 // ライブラリやプレイリストの変更をすべての端末へ通知
 library.on('progress', (progress) => hub.broadcast({ type: 'scan', progress }));
+// 曲ファイルの名前の変更・移動: 歌詞・再生回数・プレイリストを新しい名前へ引き継ぐ
+library.on('changes', (changes) => {
+  if (changes.moves.length) store.moveTracks(changes.moves);
+  lyrics.onLibraryChanges(changes);
+});
 library.on('scanned', ({ changed, version, missingFolders }) => {
   hub.broadcast({ type: 'scan', progress: null, missingFolders });
   if (changed) hub.broadcast({ type: 'library', version });
