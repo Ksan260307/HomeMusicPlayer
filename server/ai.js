@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { DATA_DIR, ROOT } from './config.js';
 import { log } from './log.js';
+import { keepAwake } from './keepawake.js';
 
 const VENV = path.join(DATA_DIR, 'ai-venv');
 const PYTHON = process.platform === 'win32' ? path.join(VENV, 'Scripts', 'python.exe') : path.join(VENV, 'bin', 'python');
@@ -19,6 +20,16 @@ const MODELS_DIR = path.join(DATA_DIR, 'ai-models');
 const IDLE_MS = 3 * 60 * 1000;
 
 export const PRIORITY = { batch: 0, prefetch: 5, playing: 8, user: 10 };
+
+/** 1 件の解析にかけてよい時間（ワーカーが固まったときに止めるため） */
+function timeLimit(task, duration) {
+  const d = Number(duration) || 600;
+  const min = 60 * 1000;
+  if (task === 'detect') return 10 * min;
+  if (task === 'align') return 15 * min + d * 3000;
+  if (task === 'transcribe') return 20 * min + d * 5000;
+  return 30 * min;
+}
 
 class AiService extends EventEmitter {
   constructor() {
@@ -30,6 +41,8 @@ class AiService extends EventEmitter {
     this.seq = 0;
     this.idleTimer = null;
     this.lastError = null;
+    // 予約中の曲ごとに状態の通知を待つので、上限の警告は出さない
+    this.setMaxListeners(0);
   }
 
   get available() {
@@ -81,6 +94,8 @@ class AiService extends EventEmitter {
   }
 
   emitStatus() {
+    // 解析が続いている間はスリープさせない
+    keepAwake('ai', !!(this.current || this.queue.length));
     this.emit('status', this.status());
   }
 
@@ -133,6 +148,7 @@ class AiService extends EventEmitter {
       /* 失敗しても動作はする */
     }
     this.proc = proc;
+    proc.stdin.on('error', () => {});
     readline.createInterface({ input: proc.stdout }).on('line', (line) => this.onLine(line));
     let errBuf = '';
     proc.stderr.on('data', (d) => {
@@ -140,10 +156,29 @@ class AiService extends EventEmitter {
     });
     proc.on('exit', (code) => {
       if (code) log('AI ワーカーが終了しました', code, errBuf.split('\n').slice(-6).join(' | '));
+      // 止めたあとに新しいワーカーを起動していれば、そちらには触らない
+      if (this.proc !== proc) return;
       this.proc = null;
-      for (const [, p] of this.pending) p.reject(new Error(`AI ワーカーが終了しました (${code}) ${errBuf.split('\n').filter(Boolean).slice(-1)[0] || ''}`));
+      // サーバーを止めたときは「失敗」にせず、次に起動したときにやり直せるようにする
+      const err = this.closing
+        ? Object.assign(new Error('サーバーを停止しました'), { cancelled: true })
+        : new Error(`AI ワーカーが終了しました (${code}) ${errBuf.split('\n').filter(Boolean).slice(-1)[0] || ''}`);
+      for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
     });
+  }
+
+  /** 固まったワーカーを止める（次の解析では新しく起動する） */
+  killWorker() {
+    const proc = this.proc;
+    if (!proc) return;
+    this.proc = null;
+    this.pending.clear();
+    try {
+      proc.kill();
+    } catch {
+      /* 無視 */
+    }
   }
 
   stopWorker() {
@@ -176,13 +211,25 @@ class AiService extends EventEmitter {
   call(cmd, args, onProgress) {
     this.startWorker();
     const id = ++this.seq;
+    const { _duration, ...payload } = args;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, onProgress });
-      this.proc.stdin.write(`${JSON.stringify({ id, cmd, ...args })}\n`);
+      const timer = setTimeout(() => {
+        log('AI 解析が時間切れになりました', cmd);
+        this.pending.delete(id);
+        reject(new Error('時間がかかりすぎたため中断しました'));
+        this.killWorker();
+      }, timeLimit(cmd, _duration));
+      const settle = (fn) => (v) => {
+        clearTimeout(timer);
+        fn(v);
+      };
+      this.pending.set(id, { resolve: settle(resolve), reject: settle(reject), onProgress });
+      this.proc.stdin.write(`${JSON.stringify({ id, cmd, ...payload })}\n`);
     });
   }
 
   shutdown() {
+    this.closing = true;
     this.clear(Infinity);
     if (this.proc) {
       try {

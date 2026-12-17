@@ -3,7 +3,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { parseFile } from 'music-metadata';
-import { htmlToText, decodeEntities, parseLrc, plainToLines, looksLikeLyrics, normKey } from './text.js';
+import { htmlToText, decodeEntities, parseLrc, plainToLines, looksLikeLyrics, normKey, LRC_MARK } from './text.js';
 
 // 外部サービスへ送る User-Agent（個人を特定できる情報は入れない）
 const UA = 'HomeMusicPlayer/1.0 (personal music player)';
@@ -78,6 +78,8 @@ export async function fromLocalFiles(track) {
     for (const f of await fsp.readdir(dir)) {
       if (/\.lrc$/i.test(f) && path.basename(f, path.extname(f)).toLowerCase() === base) {
         const text = await fsp.readFile(path.join(dir, f), 'utf8');
+        // このアプリが書き出した .lrc は、もとの歌詞から作ったものなので取得元にしない
+        if (text.includes(`[re:${LRC_MARK}]`)) continue;
         const c = candidateFromText('file', { title: track.t, artist: track.a, note: f }, text);
         if (c.lines.length) out.push({ ...c, trusted: true });
       }
@@ -213,20 +215,40 @@ export async function fromUtanet({ title, artist }) {
 }
 
 // ---------------------------------------------------------------- J-Lyric
-export async function fromJlyric({ title, artist }) {
-  const out = [];
+/** J-Lyric の検索は「、」「.」などを含む曲名だと見つからないことがあるので、そのときに使う短い検索語 */
+function jlyricKey(title) {
+  const parts = String(title).split(/[\s　、。,.!?！？・･…~〜～()（）「」『』【】[\]:：;；/／'"’]+/).filter((p) => p.length >= 2);
+  return parts.sort((a, b) => b.length - a.length)[0] || '';
+}
+
+async function jlyricSearch(title, artist) {
   const q = new URLSearchParams({ kt: title, ct: '2', ka: artist || '', ca: '2', kl: '', cl: '2' });
   const html = await getHtml(`https://j-lyric.net/search.php?${q}`, { gap: 2500 });
-  if (!html) return out;
   const rows = [];
-  for (const m of html.matchAll(/<div class="bdy"[^>]*>([\s\S]*?)<\/div>/g)) {
+  for (const m of (html || '').matchAll(/<div class="bdy"[^>]*>([\s\S]*?)<\/div>/g)) {
     const song = /<p class="mid"><a href="(\/artist\/[\w]+\/[\w]+\.html)"[^>]*>([\s\S]*?)<\/a>/.exec(m[1]);
     const art = /歌：<a[^>]*>([\s\S]*?)<\/a>/.exec(m[1]);
     if (song) rows.push({ href: song[1], title: decodeEntities(song[2]).trim(), artist: art ? decodeEntities(art[1]).trim() : '' });
   }
+  return rows;
+}
+
+export async function fromJlyric({ title, artist }) {
+  const out = [];
   const want = normKey(title);
   const wantArtist = normKey(artist);
-  const ranked = rows.filter((r) => normKey(r.title) === want).sort((a, b) => Number(normKey(b.artist) === wantArtist) - Number(normKey(a.artist) === wantArtist));
+  // 曲名が同じもの（記号の違いは無視）。片方がもう片方を含むものは点数を下げて候補にする
+  const pick = (rows) =>
+    rows
+      .map((r) => {
+        const k = normKey(r.title);
+        return { ...r, exact: k === want, near: k !== want && Math.min(k.length, want.length) >= 3 && (k.includes(want) || want.includes(k)), artistOk: !!wantArtist && normKey(r.artist) === wantArtist };
+      })
+      .filter((r) => r.exact || r.near)
+      .sort((a, b) => Number(b.exact) - Number(a.exact) || Number(b.artistOk) - Number(a.artistOk));
+  let ranked = pick(await jlyricSearch(title, artist));
+  const key = jlyricKey(title);
+  if (!ranked.length && key && key !== title) ranked = pick(await jlyricSearch(key, artist));
   for (const r of ranked.slice(0, wantArtist ? 1 : 3)) {
     const page = await getHtml(`https://j-lyric.net${r.href}`, { gap: 2500 });
     const m = page && /<p id="Lyric">([\s\S]*?)<\/p>/.exec(page);

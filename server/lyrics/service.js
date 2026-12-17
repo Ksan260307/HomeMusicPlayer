@@ -6,10 +6,12 @@ import { DATA_DIR, config, writeJsonAtomic } from '../config.js';
 import { library } from '../library.js';
 import { log } from '../log.js';
 import { ai, PRIORITY } from '../ai.js';
+import { keepAwake } from '../keepawake.js';
+import { syncLrcFile } from './lrcfile.js';
 import { fromLocalFiles, fromLrclib, fromVocadb, fromUtanet, fromJlyric } from './sources.js';
 import {
   normKey, cleanTitle, primaryArtist, parseFileName, videoIds, isInstrumentalTitle, hasVocalHint, hasInstHint,
-  isSoundtrackAlbum, looksVocaloid, plainToLines,
+  isSoundtrackAlbum, isInstArrangement, looksVocaloid, plainToLines,
 } from './text.js';
 
 const DIR = path.join(DATA_DIR, 'lyrics');
@@ -18,6 +20,7 @@ fs.mkdirSync(DIR, { recursive: true });
 
 const ACCEPT = 70; // これ以上なら自動で採用
 const REVIEW = 25; // これ以上なら「要確認」に候補として残す
+const TRANSCRIBE_MAX_SEC = 20 * 60; // これより長い曲（メドレー・DJ ミックスなど）は書き起こさない
 const UNKNOWN_ARTISTS = /^(?:unknown(?: artist)?|不明なアーティスト|various artists?|va|v\.a\.|オムニバス)$/i;
 
 const fileOf = (id) => path.join(DIR, `${id}.json`);
@@ -91,6 +94,7 @@ export function searchInfo(track) {
     videoIds: videoIds(track.path, track.t),
     vocaloid: looksVocaloid(track.a, track.aa, track.t, album, track.g, baseName),
     soundtrack: isSoundtrackAlbum({ album, genre: track.g }),
+    instArrange: isInstArrangement(album, path.basename(track.dir || path.dirname(track.path))),
   };
 }
 
@@ -121,6 +125,8 @@ class LyricsService extends EventEmitter {
     this.batch = { running: false, done: 0, total: 0 };
     this.aiBatch = { running: false, done: 0, total: 0 };
     this.indexTimer = null;
+    this.lrcChain = Promise.resolve(); // .lrc の書き出しは 1 件ずつ
+    this.lrcSweeping = false;
   }
 
   init() {
@@ -139,6 +145,7 @@ class LyricsService extends EventEmitter {
         }
       }
     }
+    if (config.lyrics.writeLrc) setTimeout(() => this.exportLrcAll(), 10000);
     // 前回の途中で止まった AI の状態を戻す
     for (const [id, s] of this.index) {
       if (s.ai === 'queued' || s.ai === 'running') {
@@ -162,11 +169,44 @@ class LyricsService extends EventEmitter {
   write(rec, { silent = false } = {}) {
     rec.updatedAt = Date.now();
     writeJsonAtomic(fileOf(rec.id), rec);
+    const before = this.index.get(rec.id);
     this.index.set(rec.id, summarize(rec));
+    // 時刻つきの歌詞ができた・変わった・無くなったときは .lrc も合わせる
+    if (config.lyrics.writeLrc && (rec.status === 'synced' || before?.s === 'synced')) this.queueLrc(rec.id);
     clearTimeout(this.indexTimer);
     this.indexTimer = setTimeout(() => this.flushIndex(), 1500);
     if (!silent) this.emit('updated', rec.id, this.index.get(rec.id));
     return rec;
+  }
+
+  queueLrc(id) {
+    this.lrcChain = this.lrcChain
+      .then(() => syncLrcFile(library.getTrack(id), this.read(id)))
+      .catch((e) => log('.lrc を保存できません', id, e.message));
+    return this.lrcChain;
+  }
+
+  /** .lrc の書き出しをオンにしたとき・起動時に、今ある時刻つきの歌詞をまとめて .lrc にする */
+  async exportLrcAll() {
+    if (this.lrcSweeping || !config.lyrics.writeLrc) return;
+    this.lrcSweeping = true;
+    const count = { written: 0, same: 0, removed: 0, skipped: 0 };
+    try {
+      for (const [id, s] of [...this.index]) {
+        if (!config.lyrics.writeLrc) break;
+        if (s.s !== 'synced') continue;
+        try {
+          const r = await syncLrcFile(library.getTrack(id), this.read(id));
+          if (r) count[r]++;
+        } catch (e) {
+          log('.lrc を保存できません', id, e.message);
+        }
+      }
+      log('.lrc を書き出しました', `新規・更新 ${count.written} / 変更なし ${count.same} / もとからある .lrc のため保存せず ${count.skipped}`);
+    } finally {
+      this.lrcSweeping = false;
+    }
+    return count;
   }
 
   flushIndex() {
@@ -194,7 +234,10 @@ class LyricsService extends EventEmitter {
   ensure(id, prio = PRIORITY.user, rec = this.read(id)) {
     if (!library.getTrack(id)) return;
     if (!rec || rec.status === 'error') return this.enqueue(id, prio);
-    if (!config.lyrics.aiAuto || !ai.available || rec.locked || rec.ai?.state === 'failed') return;
+    if (!ai.available || rec.locked) return;
+    // まとめて解析で順番待ちの曲を再生したら、先に解析する
+    if (rec.ai?.state === 'queued' && rec.ai.task) return void this.runAi(id, rec.ai.task, prio);
+    if (!config.lyrics.aiAuto || rec.ai?.state === 'failed') return;
     if (rec.status === 'plain' && rec.timing == null) this.runAi(id, 'align', prio);
     else if (rec.status === 'none' && rec.kind !== 'inst' && rec.kind !== 'novox' && !rec.ai) this.runAi(id, 'detect', prio);
   }
@@ -236,6 +279,8 @@ class LyricsService extends EventEmitter {
       this.busy = false;
       if (this.batch.running && !this.queue.some((q) => q.prio === PRIORITY.batch)) {
         this.batch.running = false;
+        keepAwake('lyrics-batch', false);
+        this.checkAiBatchDone();
         this.emitJobs();
       }
     }
@@ -268,6 +313,18 @@ class LyricsService extends EventEmitter {
     if (local.length) {
       const best = local.find((c) => c.synced) || local[0];
       return this.adopt(rec, best, { score: 200, reasons: ['曲ファイルの歌詞'] }, prio);
+    }
+
+    // 楽器で演奏したアルバム（ソロギター・オルゴール・インスト集など）は、原曲の歌詞を当てはめないよう
+    // ネットでは探さず、AI のボーカル判定に任せる
+    if (info.instArrange && rec.kindBy !== 'manual') {
+      rec.status = 'none';
+      rec.lines = [];
+      rec.reasons = ['楽器の演奏アルバムのため、歌詞サイトでは探していません'];
+      this.write(rec);
+      const aiPrio = this.aiPrio(prio);
+      if (aiPrio != null && rec.kind !== 'inst' && rec.kind !== 'novox') this.runAi(id, 'detect', aiPrio);
+      return rec;
     }
 
     // 2) ネット（ボカロらしい曲は VocaDB を先に）
@@ -315,7 +372,8 @@ class LyricsService extends EventEmitter {
     rec.lines = [];
     // 見つからなかった: AI でボーカル判定 → 歌ものなら書き起こし
     this.write(rec);
-    if (ai.available && config.lyrics.aiAuto && prio >= PRIORITY.prefetch && rec.kind !== 'inst' && rec.kind !== 'novox') this.runAi(id, 'detect', prio);
+    const aiPrio = this.aiPrio(prio);
+    if (aiPrio != null && rec.kind !== 'inst' && rec.kind !== 'novox') this.runAi(id, 'detect', aiPrio);
     return rec;
   }
 
@@ -337,11 +395,21 @@ class LyricsService extends EventEmitter {
     }
     rec.ai = null;
     this.write(rec);
-    if (rec.status === 'plain' && ai.available && config.lyrics.aiAuto && prio >= PRIORITY.prefetch) this.runAi(rec.id, 'align', prio);
+    const aiPrio = this.aiPrio(prio);
+    if (rec.status === 'plain' && aiPrio != null) this.runAi(rec.id, 'align', aiPrio);
     return rec;
   }
 
   // ---------------------------------------------------------------- AI
+  /** 歌詞を探したあとに AI 解析を続けるか（続けるならその優先度） */
+  aiPrio(prio) {
+    if (!ai.available) return null;
+    if (prio >= PRIORITY.prefetch && config.lyrics.aiAuto) return prio;
+    // 「AI でまとめて解析」中は、ネットで探し終えた曲も順番に解析する
+    if (this.aiBatch.running) return PRIORITY.batch;
+    return null;
+  }
+
   /** AI 解析を予約して、終わったら結果を反映する */
   runAi(id, task, prio = PRIORITY.user) {
     const track = library.getTrack(id);
@@ -378,11 +446,11 @@ class LyricsService extends EventEmitter {
   }
 
   aiArgs(task, track, rec) {
-    if (task === 'detect') return { path: track.path };
-    if (task === 'transcribe') return { path: track.path, title: track.t, artist: track.a };
+    if (task === 'detect') return { path: track.path, _duration: track.d };
+    if (task === 'transcribe') return { path: track.path, title: track.t, artist: track.a, _duration: track.d };
     if (task === 'align') {
       if (!rec?.lines?.length) return null;
-      return { path: track.path, lines: rec.lines.map((l) => l.text) };
+      return { path: track.path, lines: rec.lines.map((l) => l.text), _duration: track.d };
     }
     return null;
   }
@@ -415,8 +483,14 @@ class LyricsService extends EventEmitter {
         rec.kindScore = Math.round(c.score * 100) / 100;
       }
       if (rec.kind === 'inst' || rec.kind === 'novox') rec.status = rec.lines.length ? rec.status : 'inst';
+      const wantText = rec.kind === 'vocal' && !rec.lines.length && !rec.locked;
+      if (wantText && (track?.d || 0) > TRANSCRIBE_MAX_SEC) {
+        rec.ai = { state: 'failed', task: 'transcribe', error: '20 分を超える曲は書き起こしません', at: Date.now() };
+        return this.write(rec);
+      }
       this.write(rec);
-      if (rec.kind === 'vocal' && !rec.lines.length && !rec.locked) this.runAi(id, 'transcribe', prio);
+      // まとめて解析では、ボーカル判定とタイミング合わせを先に済ませてから書き起こす
+      if (wantText) this.runAi(id, 'transcribe', prio <= PRIORITY.batch ? PRIORITY.batch - 1 : prio);
       return;
     }
     if (task === 'transcribe') {
@@ -568,6 +642,7 @@ class LyricsService extends EventEmitter {
   }
 
   startBatch() {
+    if (this.batch.running) return this.batch;
     let n = 0;
     for (const id of library.tracks.keys()) {
       const s = this.index.get(id);
@@ -577,6 +652,7 @@ class LyricsService extends EventEmitter {
       }
     }
     this.batch = { running: n > 0, done: 0, total: n };
+    keepAwake('lyrics-batch', n > 0);
     this.emitJobs();
     return this.batch;
   }
@@ -584,25 +660,37 @@ class LyricsService extends EventEmitter {
   stopBatch() {
     this.queue = this.queue.filter((q) => q.prio > PRIORITY.batch);
     this.batch.running = false;
+    keepAwake('lyrics-batch', false);
+    this.checkAiBatchDone();
     this.emitJobs();
     return this.batch;
   }
 
   startAiBatch() {
     if (!ai.available) throw Object.assign(new Error('AI 解析の環境がありません'), { status: 409 });
+    // 先に「実行中」にしておく（ネットで探している途中の曲も、終わりしだい解析する）
+    this.aiBatch = { running: true, total: 0 };
+    // まだネットで探していない曲があれば、先に探す（見つからなかった曲だけを AI で解析する）
+    this.startBatch();
     let n = 0;
     for (const id of library.tracks.keys()) {
       const s = this.index.get(id);
       if (!s || s.lk || s.ai === 'queued' || s.ai === 'running' || s.ai === 'failed') continue;
+      const missing = s.s === 'none' || s.s === 'error';
       if (s.s === 'plain' && !s.tm) {
         this.runAi(id, 'align', PRIORITY.batch);
         n++;
-      } else if ((s.s === 'none' || s.s === 'error') && s.k !== 'inst' && s.k !== 'novox' && s.ai !== 'done') {
+      } else if (missing && s.k === 'vocal') {
+        // ボーカル判定は済んでいて、書き起こしが途中で止まった曲
+        this.runAi(id, 'transcribe', PRIORITY.batch - 1);
+        n++;
+      } else if (missing && s.k !== 'inst' && s.k !== 'novox' && s.ai !== 'done') {
         this.runAi(id, 'detect', PRIORITY.batch);
         n++;
       }
     }
-    this.aiBatch = { running: n > 0, total: n };
+    this.aiBatch.total = n;
+    this.checkAiBatchDone();
     this.emitJobs();
     return this.aiBatch;
   }
@@ -611,6 +699,16 @@ class LyricsService extends EventEmitter {
     ai.clear(PRIORITY.prefetch);
     this.aiBatch.running = false;
     this.emitJobs();
+  }
+
+  /** ネットの検索も AI の順番待ちも無くなったら「まとめて解析」を終える */
+  checkAiBatchDone() {
+    if (!this.aiBatch.running || this.batch.running) return;
+    const st = ai.status();
+    if (!st.running && !st.queued) {
+      this.aiBatch.running = false;
+      this.emitJobs();
+    }
   }
 
   jobs() {
@@ -630,4 +728,8 @@ function stripCandidate(c) {
 }
 
 export const lyrics = new LyricsService();
-ai.on('status', () => lyrics.emitJobs());
+ai.on('status', () => {
+  // 解析が終わった直後に続きの書き起こしが予約されることがあるので、それを待ってから確かめる
+  setImmediate(() => lyrics.checkAiBatchDone());
+  lyrics.emitJobs();
+});

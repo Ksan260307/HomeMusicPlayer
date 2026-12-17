@@ -25,6 +25,7 @@ const DEFAULTS = {
     // 歌ネットは自動取得をボット対策で止めているため既定では使わない
     sources: { lrclib: true, vocadb: true, utanet: false, jlyric: true },
     aiAuto: true, // 再生中・次に再生する曲を自動で AI 解析する
+    writeLrc: false, // 曲と同じフォルダに .lrc ファイルも保存する
   },
   // Spotify 連携（Client ID は Spotify の開発者ページで作成）
   spotify: { clientId: '' },
@@ -99,7 +100,12 @@ class Config {
       const cur = { ...DEFAULTS.lyrics, ...next.lyrics };
       const sources = { ...DEFAULTS.lyrics.sources, ...cur.sources };
       for (const k of Object.keys(DEFAULTS.lyrics.sources)) if (typeof patch.lyrics.sources?.[k] === 'boolean') sources[k] = patch.lyrics.sources[k];
-      next.lyrics = { ...cur, sources, aiAuto: typeof patch.lyrics.aiAuto === 'boolean' ? patch.lyrics.aiAuto : cur.aiAuto };
+      next.lyrics = {
+        ...cur,
+        sources,
+        aiAuto: typeof patch.lyrics.aiAuto === 'boolean' ? patch.lyrics.aiAuto : cur.aiAuto,
+        writeLrc: typeof patch.lyrics.writeLrc === 'boolean' ? patch.lyrics.writeLrc : cur.writeLrc,
+      };
     }
     if (patch.spotify && typeof patch.spotify === 'object' && typeof patch.spotify.clientId === 'string') {
       next.spotify = { ...DEFAULTS.spotify, ...next.spotify, clientId: patch.spotify.clientId.trim().replace(/[^0-9a-f]/gi, '').slice(0, 64) };
