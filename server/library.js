@@ -119,6 +119,7 @@ class Library extends EventEmitter {
     this.progress = null;
     this.watchers = [];
     this.watchTimer = null;
+    this.ownWrites = new Map(); // このアプリが .lrc を書いたフォルダ → いつまで変更の通知を無視するか
     this._payload = null;
   }
 
@@ -144,6 +145,23 @@ class Library extends EventEmitter {
     return this.scan();
   }
 
+  /** パスから曲を探す（フォルダ監視で、曲ファイルが本当に変わったかを確かめるため） */
+  findByPath(p) {
+    if (!this.pathIndex || this.pathIndex.tracks !== this.tracks) {
+      const map = new Map();
+      for (const t of this.tracks.values()) map.set(normPath(t.path), t);
+      this.pathIndex = { tracks: this.tracks, map };
+    }
+    return this.pathIndex.map.get(normPath(p));
+  }
+
+  /** このアプリが音楽フォルダにファイル（.lrc）を書いたときは、そのフォルダの変更で読み直さない */
+  noteOwnWrite(dir) {
+    const now = Date.now();
+    if (this.ownWrites.size > 500) for (const [k, until] of this.ownWrites) if (until < now) this.ownWrites.delete(k);
+    this.ownWrites.set(path.resolve(dir).toLowerCase(), now + 10000);
+  }
+
   // ---- フォルダ監視（追加・削除を自動で反映） ----
   watch() {
     for (const w of this.watchers) w.close();
@@ -154,8 +172,24 @@ class Library extends EventEmitter {
           if (!name) return;
           const ext = path.extname(String(name)).toLowerCase();
           if (ext && !AUDIO_EXT.has(ext) && !/\.(jpe?g|png)$/i.test(ext)) return;
-          clearTimeout(this.watchTimer);
-          this.watchTimer = setTimeout(() => this.scan().catch((e) => log('scan error', e)), 8000);
+          const full = path.resolve(folder, String(name));
+          if ((this.ownWrites.get(full.toLowerCase()) || 0) > Date.now()) return;
+          const rescan = () => {
+            clearTimeout(this.watchTimer);
+            this.watchTimer = setTimeout(() => this.scan().catch((e) => log('scan error', e)), 8000);
+          };
+          // 曲ファイルの「変更」は、再生や AI 解析で読んだだけ（最終アクセス日時の更新）のことが多い。
+          // 更新日時と大きさが変わっていなければ読み直さない
+          if (_ev === 'change' && AUDIO_EXT.has(ext)) {
+            const known = this.findByPath(full);
+            if (known) {
+              fss.stat(full, (err, st) => {
+                if (err || known.mt !== Math.round(st.mtimeMs) || known.sz !== st.size) rescan();
+              });
+              return;
+            }
+          }
+          rescan();
         });
         w.on('error', () => {});
         this.watchers.push(w);
@@ -232,6 +266,7 @@ class Library extends EventEmitter {
         }
       }
       this.tracks = next;
+      this.pathIndex = null;
       if (changed) {
         this.version = Date.now();
         this.buildIndexes();

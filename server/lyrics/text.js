@@ -79,6 +79,10 @@ export const hasVocalHint = (...texts) => texts.some((t) => VOCAL_HINT.test(nfkc
 const INST_HINT = /(?:\bbgm\b|\bstage\s*\d|\bbattle\b|\bfield\b|\bdungeon\b|\bboss\b|\btitle\s*screen\b|\bmenu\b|\bjingle\b|ジングル|戦闘|ボス|フィールド|ダンジョン)/i;
 export const hasInstHint = (...texts) => texts.some((t) => INST_HINT.test(nfkc(t)));
 
+/** 楽器での演奏・アレンジのアルバム（原曲の歌詞を当てはめてはいけない。歌の有無は音で判断する） */
+const INST_ALBUM = /(?:\binstrumental\b|インスト|\bkaraoke\b|カラオケ|\boff\s*vocal\b|オフ\s*ボーカル|\bminus\s*one\b|ソロ\s*[・･]?\s*ギター|ギター\s*ソロ|\bsolo\s*guitar\b|\bguitar\s*solo\b|\bsuper\s*guitar\b|オルゴール|\bmusic\s*box\b|ピアノ\s*(?:ソロ|コレクション|アレンジ|曲集|で弾く)|\bpiano\s*(?:solo|collection|arrangements?)\b|\bhealing\s*music\b|ヒーリング|α波|\barrange\s*(?:album|version)\b|\bre-?\s*arranged\b)/i;
+export const isInstArrangement = (...texts) => texts.some((t) => INST_ALBUM.test(nfkc(t)));
+
 /** サウンドトラックらしいアルバム */
 export function isSoundtrackAlbum({ album = '', genre = '' } = {}) {
   return /(?:soundtrack|サウンドトラック|サントラ|\bost\b|\bbgm\b|original\s*score|game\s*music|ゲーム音楽)/i.test(nfkc(`${album} ${genre}`)) || /^(?:soundtrack|game|video game|anime|bgm)$/i.test(nfkc(genre).trim());
@@ -163,6 +167,24 @@ export function linesToLrc(lines) {
 }
 
 export const linesToPlain = (lines) => lines.map((l) => l.text).join('\n');
+
+// ------------------------------------------------------------ .lrc ファイル
+/** このアプリが書き出した .lrc の印（[re:] は LRC を作ったソフトの名前を書く項目） */
+export const LRC_MARK = 'HomeMusicPlayer';
+
+/** ふりがな「漢字(かんじ)」を外す（他のプレイヤーでは表示できないため） */
+const RUBY = /([一-鿿々〆ヵヶ]+)[(（]([ぁ-ゖァ-ヺー]+)[)）]/g;
+export const stripRuby = (s) => String(s).replace(RUBY, '$1');
+
+/** 他のプレイヤー向けの .lrc の中身（UTF-8 BOM・CRLF。古いプレイヤーでも文字化けしにくい形） */
+export function buildLrcFile(track, lines) {
+  const tag = (k, v) => (v ? `[${k}:${String(v).replace(/[\r\n\]]/g, ' ').trim()}]` : null);
+  const d = Number(track.d) || 0;
+  const length = d ? `${Math.floor(d / 60)}:${String(Math.floor(d % 60)).padStart(2, '0')}` : null;
+  const head = [tag('ti', track.t), tag('ar', track.a), tag('al', track.al), tag('length', length), `[re:${LRC_MARK}]`].filter(Boolean);
+  const body = linesToLrc(lines.filter((l) => l.t != null).map((l) => ({ t: Math.max(0, l.t), text: stripRuby(l.text).trim() }))).split('\n');
+  return `\ufeff${[...head, ...body].join('\r\n')}\r\n`;
+}
 
 /** 歌詞らしさの簡単なチェック（取得したページが歌詞でない場合をはじく） */
 export function looksLikeLyrics(text) {

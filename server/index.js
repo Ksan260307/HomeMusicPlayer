@@ -17,6 +17,7 @@ import { log } from './log.js';
 import { lyrics } from './lyrics/service.js';
 import { ai, PRIORITY } from './ai.js';
 import { spotify } from './spotify.js';
+import { keepAwakeShutdown } from './keepawake.js';
 
 const APP_ID = 'HomeMusicPlayer';
 const COOKIE = 'hmp_k';
@@ -363,7 +364,10 @@ async function handleApi(req, res, url, info) {
       }
     }
     const spBefore = config.get('spotify')?.clientId || '';
+    const lrcBefore = config.lyrics.writeLrc;
     config.update(body);
+    // .lrc の書き出しをオンにしたら、今ある歌詞をまとめて書き出す
+    if (config.lyrics.writeLrc && !lrcBefore) lyrics.exportLrcAll();
     // Client ID を変えたら、以前のアプリでのログインは使えないので消す
     if ((config.get('spotify')?.clientId || '') !== spBefore) spotify.logout();
     if (JSON.stringify(config.get('musicFolders')) !== before) {
@@ -517,6 +521,7 @@ function shutdown() {
     /* 無視 */
   }
   ai.shutdown();
+  keepAwakeShutdown();
   hub.closeAll();
   server.close();
   setTimeout(() => process.exit(0), 500).unref();
