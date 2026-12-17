@@ -428,6 +428,8 @@ function libraryHome(route, ctx) {
     ['#/songs', 'music', '曲'],
     ['#/genres', 'tag', 'ジャンル'],
     ['#/smart/fav', 'heart', 'お気に入り'],
+    ['#/spotify', 'spotify', 'Spotify'],
+    ['#/lyrics-review', 'lyrics', '歌詞の確認'],
   ];
   const list = h('div.nav-list', { role: 'list' });
   for (const [href, ic, label] of cats) list.append(h('a.nav-row', { href, role: 'listitem' }, h('span.nav-ic', icon(ic)), h('span.ellip', label), icon('chevron-right', 'ic-sm dim')));

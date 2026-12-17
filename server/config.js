@@ -20,6 +20,14 @@ const DEFAULTS = {
   requireToken: true,
   token: null,
   serverName: os.hostname(),
+  // 歌詞: 使う取得元と、AI 解析の設定
+  lyrics: {
+    // 歌ネットは自動取得をボット対策で止めているため既定では使わない
+    sources: { lrclib: true, vocadb: true, utanet: false, jlyric: true },
+    aiAuto: true, // 再生中・次に再生する曲を自動で AI 解析する
+  },
+  // Spotify 連携（Client ID は Spotify の開発者ページで作成）
+  spotify: { clientId: '' },
 };
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -87,6 +95,15 @@ class Config {
     }
     if (typeof patch.requireToken === 'boolean') next.requireToken = patch.requireToken;
     if (typeof patch.serverName === 'string' && patch.serverName.trim()) next.serverName = patch.serverName.trim().slice(0, 60);
+    if (patch.lyrics && typeof patch.lyrics === 'object') {
+      const cur = { ...DEFAULTS.lyrics, ...next.lyrics };
+      const sources = { ...DEFAULTS.lyrics.sources, ...cur.sources };
+      for (const k of Object.keys(DEFAULTS.lyrics.sources)) if (typeof patch.lyrics.sources?.[k] === 'boolean') sources[k] = patch.lyrics.sources[k];
+      next.lyrics = { ...cur, sources, aiAuto: typeof patch.lyrics.aiAuto === 'boolean' ? patch.lyrics.aiAuto : cur.aiAuto };
+    }
+    if (patch.spotify && typeof patch.spotify === 'object' && typeof patch.spotify.clientId === 'string') {
+      next.spotify = { ...DEFAULTS.spotify, ...next.spotify, clientId: patch.spotify.clientId.trim().replace(/[^0-9a-f]/gi, '').slice(0, 64) };
+    }
     this.data = next;
     this.save();
     return this.data;
@@ -109,7 +126,14 @@ class Config {
       port: this.data.port,
       requireToken: this.data.requireToken,
       serverName: this.data.serverName,
+      lyrics: this.lyrics,
+      spotify: { clientId: this.data.spotify?.clientId || '' },
     };
+  }
+
+  get lyrics() {
+    const l = { ...DEFAULTS.lyrics, ...this.data.lyrics };
+    return { ...l, sources: { ...DEFAULTS.lyrics.sources, ...l.sources } };
   }
 }
 

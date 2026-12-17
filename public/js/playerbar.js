@@ -7,6 +7,7 @@ import { h, icon, iconButton, fmtTime, throttle, toast } from './util.js';
 import { artEl, VirtualList, showMenu, isMobileLayout } from './ui.js';
 import { trackMenu, deviceIcon, targetLabel } from './actions.js';
 import { go, enc, pushHash, canGoBack, canGoForward, onNavChange } from './nav.js';
+import { LyricsPanel } from './lyrics.js';
 
 // ------------------------------------------------------------ シークバー
 function seekBar(cls = '') {
@@ -205,7 +206,7 @@ export class QueueView {
 }
 
 // ------------------------------------------------------------ PC のツールバー
-export function buildToolbar({ onSearch, onToggleQueue, onToggleSidebar }) {
+export function buildToolbar({ onSearch, onToggleQueue, onToggleLyrics, onToggleSidebar }) {
   const prev = iconButton('prev', '前の曲 (Ctrl+←)', () => ctl.prev(), 'tb-btn');
   const play = iconButton('play', '再生 / 一時停止 (Space)', () => ctl.toggle(), 'tb-btn tb-play');
   const next = iconButton('next', '次の曲 (Ctrl+→)', () => ctl.next(), 'tb-btn');
@@ -233,6 +234,7 @@ export function buildToolbar({ onSearch, onToggleQueue, onToggleSidebar }) {
   );
   const deviceBtn = iconButton('speaker', '再生するデバイス', (e) => openDevicePicker(e.currentTarget), 'tb-btn tb-device');
   const queueBtn = iconButton('list', '次に再生（キュー）', () => onToggleQueue(), 'tb-btn tb-queue');
+  const lyricsBtn = iconButton('lyrics', '歌詞', () => onToggleLyrics(), 'tb-btn tb-lyrics');
   const menuBtn = iconButton('menu', 'サイドバー', () => onToggleSidebar(), 'tb-btn tb-menu');
   const searchInput = h('input.input.tb-search-input', { type: 'search', placeholder: '検索', 'aria-label': 'ライブラリを検索 (Ctrl+F)', autocomplete: 'off' });
   searchInput.addEventListener('input', () => onSearch(searchInput.value));
@@ -256,7 +258,7 @@ export function buildToolbar({ onSearch, onToggleQueue, onToggleSidebar }) {
   const toolbar = h('header#toolbar',
     h('div.tb-left', menuBtn, h('div.tb-nav', backBtn, fwdBtn), h('div.tb-transport', prev, play, next), volWrap),
     lcd,
-    h('div.tb-right', remoteBadge, deviceBtn, queueBtn, h('label.tb-search', icon('search', 'search-ic'), searchInput), qrBtn),
+    h('div.tb-right', remoteBadge, deviceBtn, lyricsBtn, queueBtn, h('label.tb-search', icon('search', 'search-ic'), searchInput), qrBtn),
   );
 
   let lastTrackId = 0;
@@ -310,7 +312,7 @@ export function buildToolbar({ onSearch, onToggleQueue, onToggleSidebar }) {
   ctl.on('time', updateTime);
   lib.on('change', update);
   update();
-  return { el: toolbar, searchInput, queueBtn };
+  return { el: toolbar, searchInput, queueBtn, lyricsBtn };
 }
 
 // ------------------------------------------------------------ スマホ: ミニプレイヤー
@@ -383,6 +385,7 @@ export function buildFullPlayer() {
   const vol = volumeBar();
   const volRow = h('div.fp-volume', icon('volume-1', 'ic-sm dim'), vol, icon('volume-2', 'ic-sm dim'));
   const queueToggle = h('button.fp-foot-btn', { type: 'button' }, icon('list'), h('span', '次に再生'));
+  const lyricsToggle = h('button.fp-foot-btn', { type: 'button' }, icon('lyrics'), h('span', '歌詞'));
   const devicesBtn = h('button.fp-foot-btn', { type: 'button', onclick: (e) => openDevicePicker(e.currentTarget) }, icon('speaker'), h('span', 'デバイス'));
   const main = h('div.fp-main',
     art,
@@ -395,27 +398,39 @@ export function buildFullPlayer() {
   );
   let queueView = null;
   const queueHost = h('div.fp-queue');
-  queueToggle.addEventListener('click', () => {
-    const on = !el.classList.contains('show-queue');
-    el.classList.toggle('show-queue', on);
-    queueToggle.classList.toggle('on', on);
-    if (on && !queueView) {
+  let lyricsPanel = null;
+  const lyricsHost = h('div.fp-lyrics');
+  const showPane = (which) => {
+    const q = which === 'queue';
+    const l = which === 'lyrics';
+    el.classList.toggle('show-queue', q);
+    el.classList.toggle('show-lyrics', l);
+    queueToggle.classList.toggle('on', q);
+    lyricsToggle.classList.toggle('on', l);
+    if (q && !queueView) {
       queueView = new QueueView({ compact: true });
       queueHost.append(queueView.el);
     }
-  });
+    if (l && !lyricsPanel) {
+      lyricsPanel = new LyricsPanel({ compact: true });
+      lyricsHost.append(lyricsPanel.el);
+    }
+    lyricsPanel?.setVisible(l);
+  };
+  queueToggle.addEventListener('click', () => showPane(el.classList.contains('show-queue') ? null : 'queue'));
+  lyricsToggle.addEventListener('click', () => showPane(el.classList.contains('show-lyrics') ? null : 'lyrics'));
   el.append(
     h('div.fp-bg'),
     h('div.fp-head', closeBtn, deviceLabel, moreBtn),
-    h('div.fp-body', main, queueHost),
-    h('div.fp-foot', devicesBtn, queueToggle),
+    h('div.fp-body', main, queueHost, lyricsHost),
+    h('div.fp-foot', lyricsToggle, devicesBtn, queueToggle),
   );
 
   // 下方向へのスワイプで閉じる
   let startY = null;
   let dy = 0;
   el.addEventListener('touchstart', (e) => {
-    if (e.target.closest('input, .fp-queue')) return;
+    if (e.target.closest('input, .fp-queue, .fp-lyrics')) return;
     startY = e.touches[0].clientY;
     dy = 0;
   }, { passive: true });
@@ -478,8 +493,10 @@ export function buildFullPlayer() {
   };
   const close = (fromPop = false) => {
     if (!el.classList.contains('open')) return;
-    el.classList.remove('open', 'show-queue');
+    el.classList.remove('open', 'show-queue', 'show-lyrics');
     queueToggle.classList.remove('on');
+    lyricsToggle.classList.remove('on');
+    lyricsPanel?.setVisible(false);
     el.setAttribute('aria-hidden', 'true');
     if (!fromPop && location.hash === '#/nowplaying') history.back();
   };

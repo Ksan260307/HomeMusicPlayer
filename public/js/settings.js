@@ -24,11 +24,11 @@ export function applyAppearance() {
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#1c1c1e' : '#f6f6f8');
 }
 
-function section(title, ...children) {
+export function section(title, ...children) {
   return h('section.settings-section', h('h2.settings-title', title), h('div.settings-card', ...children));
 }
 
-function settingRow(label, control, desc) {
+export function settingRow(label, control, desc) {
   return h('div.setting-row', h('div.setting-label', h('div', label), desc ? h('div.setting-desc', desc) : null), h('div.setting-control', control));
 }
 
@@ -235,10 +235,82 @@ export function settingsView() {
     );
   };
 
+  // 歌詞
+  const lyricsSection = section('歌詞');
+  const spotifySection = section('Spotify');
+  el.append(lyricsSection, spotifySection);
+
+  const renderLyrics = async () => {
+    const card = lyricsSection.querySelector('.settings-card');
+    const host = cfg?.isHost;
+    const l = cfg?.lyrics;
+    let jobs = null;
+    try {
+      jobs = (await api.get('/api/lyrics')).jobs;
+    } catch {
+      /* 無視 */
+    }
+    const aiOk = jobs?.ai?.available;
+    const toggle = (checked, label, onChange) => {
+      const input = h('input', { type: 'checkbox', checked, disabled: !host, 'aria-label': label });
+      input.addEventListener('change', () => onChange(input.checked));
+      return h('label.switch', input, h('span'));
+    };
+    const saveLyrics = async (patch) => {
+      try {
+        cfg = await api.put('/api/config', { lyrics: patch });
+        toast('保存しました');
+      } catch (e) {
+        toast(e.message);
+      }
+    };
+    const srcRow = (key, label, desc) => settingRow(label, toggle(!!l?.sources?.[key], label, (v) => saveLyrics({ sources: { [key]: v } })), desc);
+    card.replaceChildren(
+      settingRow('歌詞の確認・まとめて処理', h('a.btn', { href: '#/lyrics-review' }, icon('lyrics'), h('span', '開く')), '見つからなかった曲や、判定に自信のない曲をまとめて確認します'),
+      srcRow('lrclib', 'LRCLIB から取得', '時刻つき（流れる）歌詞の公開データベース'),
+      srcRow('vocadb', 'VocaDB から取得', 'ボーカロイド曲のデータベース（ニコニコ動画の動画 ID でも探します）'),
+      srcRow('jlyric', 'J-Lyric から取得', '歌詞サイト。時刻はないため AI でタイミングを合わせます'),
+      srcRow('utanet', '歌ネットから取得', '現在、自動での取得が制限されているため通常はオフにしてください'),
+      settingRow('AI で自動解析', toggle(!!l?.aiAuto, 'AI で自動解析', (v) => saveLyrics({ aiAuto: v })), '再生中・次に再生する曲で、歌詞が見つからない・タイミングがないときに AI で解析します（PC の負荷が上がります）'),
+      settingRow('AI 解析', h('span', { class: aiOk ? 'ok-text' : 'dim' }, aiOk ? '使えます' : 'セットアップされていません'),
+        aiOk ? 'ボーカル判定・歌詞の書き起こし・タイミング合わせ（CPU で動くため 1 曲に数十秒〜数分）'
+          : 'scripts\\setup-ai.ps1 を実行すると使えるようになります（約 3GB のダウンロード）'),
+    );
+  };
+
+  const renderSpotify = async () => {
+    const card = spotifySection.querySelector('.settings-card');
+    const host = cfg?.isHost;
+    let st = null;
+    try {
+      st = await api.get('/api/spotify/status');
+    } catch {
+      /* 無視 */
+    }
+    const idInput = h('input.input.mono', { type: 'text', value: cfg?.spotify?.clientId || '', placeholder: '未設定', 'aria-label': 'Spotify の Client ID', spellcheck: false, disabled: !host });
+    idInput.addEventListener('change', async () => {
+      try {
+        cfg = await api.put('/api/config', { spotify: { clientId: idInput.value } });
+        toast(cfg.spotify.clientId ? 'Client ID を保存しました' : 'Client ID を消しました');
+        renderSpotify();
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+    card.replaceChildren(
+      settingRow('状態', h('a.btn', { href: '#/spotify' }, icon('spotify'), h('span', st?.connected ? `${st.user?.name || ''} で接続中` : st?.configured ? '接続する' : 'はじめ方')),
+        st?.connected ? (st.premium === false ? 'Premium が確認できないため、再生は Spotify アプリで行います' : 'Spotify の曲を検索して、この PC やスマホの Spotify アプリで再生できます') : 'Spotify の開発者ページでアプリを作り、Client ID を設定します'),
+      settingRow('Client ID', idInput, 'Spotify for Developers で作ったアプリの Client ID（Client Secret は不要）'),
+      settingRow('Redirect URI', h('code.sp-code', st?.redirectUri || ''), 'Spotify のアプリ設定にこの URL を登録してください'),
+    );
+  };
+
   api.get('/api/config').then((c) => {
     cfg = c;
     renderFolders();
     renderHostOnly();
+    renderLyrics();
+    renderSpotify();
   });
 
   // ショートカット
@@ -251,6 +323,8 @@ export function settingsView() {
     ['ダブルクリック / Enter', '曲を再生'],
     ['右クリック', '曲・アルバムのメニュー'],
     ['Ctrl / Shift + クリック', '複数の曲を選択'],
+    ['Space / ↑ ↓', '歌詞のタイミング編集中: この行の開始を記録 / 行を選ぶ'],
+    ['Esc', 'カラオケ表示を閉じる'],
   ];
   el.append(section('キーボードショートカット（PC）', h('dl.keys', keys.map(([k, v]) => [h('dt', h('kbd', k)), h('dd', v)]))));
   el.append(h('p.about', 'Home Music Player · ', h('a', { href: 'https://github.com/Ksan260307/HomeMusicPlayer', target: '_blank', rel: 'noopener' }, 'GitHub')));

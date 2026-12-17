@@ -35,6 +35,13 @@ export function h(tag, attrs, ...children) {
   return el;
 }
 
+/** 子要素を入れ替える（null・false・配列も扱える。DOM の replaceChildren は null を文字にしてしまう） */
+export function fill(el, ...children) {
+  el.replaceChildren();
+  append(el, children);
+  return el;
+}
+
 function append(el, children) {
   for (const c of children) {
     if (c == null || c === false) continue;

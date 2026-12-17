@@ -12,6 +12,9 @@ import { parseRoute, go, enc, replaceHash, goBack, navInfo } from './nav.js';
 import { captureScroll, rememberScroll, savedScroll, applyScroll, scrollToTop, stopRestoring } from './scrollmem.js';
 import { newPlaylistWith, playlistMenu, deviceIcon, targetLabel } from './actions.js';
 import { dragState } from './tracklist.js';
+import { LyricsPanel } from './lyrics.js';
+import { lyricsEditView, lyricsReviewView } from './lyricsviews.js';
+import { spotifyView } from './spotify.js';
 
 applyAppearance();
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyAppearance);
@@ -52,6 +55,9 @@ function buildSidebar() {
     ['#/genres', 'tag', 'ジャンル'],
   ];
   const libSection = h('div.sb-section', h('div.sb-head', 'ライブラリ'), ...libLinks.map(([href, ic, label]) => h('a.sb-item', { href }, icon(ic), h('span.ellip', label))));
+  const moreSection = h('div.sb-section', h('div.sb-head', 'その他'),
+    h('a.sb-item', { href: '#/spotify' }, icon('spotify'), h('span.ellip', 'Spotify')),
+    h('a.sb-item', { href: '#/lyrics-review' }, icon('lyrics'), h('span.ellip', '歌詞の確認')));
   const plList = h('div.sb-playlists');
   const addBtn = iconButton('plus', '新規プレイリスト', () => newPlaylistWith([]).then((pl) => pl && go(`#/playlist/${pl.id}`)), 'sb-add');
   makeDropTarget(addBtn, (ids) => newPlaylistWith(ids.map((id) => lib.trackById.get(id)).filter(Boolean)));
@@ -60,7 +66,7 @@ function buildSidebar() {
     h('div.sb-foot-row',
       h('a.sb-item.small', { href: '#/settings' }, icon('settings'), h('span', '設定')),
       h('a.sb-item.small', { href: '#/connect' }, icon('qr'), h('span', 'スマホで開く'))));
-  nav.append(h('div.sb-scroll', libSection, plSection), footer);
+  nav.append(h('div.sb-scroll', libSection, plSection, moreSection), footer);
 
   const renderPlaylists = () => {
     plList.replaceChildren();
@@ -139,7 +145,7 @@ function buildTopbar() {
 }
 
 const TABS = [
-  ['library', '#/library', 'library', 'ライブラリ', ['library', 'songs', 'genres', 'genre', 'recent', 'settings', 'connect']],
+  ['library', '#/library', 'library', 'ライブラリ', ['library', 'songs', 'genres', 'genre', 'recent', 'settings', 'connect', 'lyrics', 'lyrics-review', 'spotify']],
   ['artists', '#/artists', 'user', 'アーティスト', ['artists', 'artist']],
   ['albums', '#/albums', 'disc', 'アルバム', ['albums', 'album']],
   ['playlists', '#/playlists', 'playlist', 'プレイリスト', ['playlists', 'playlist', 'smart']],
@@ -163,7 +169,8 @@ let queueView = null;
 const queuePanel = h('aside#queue-panel', { 'aria-label': '再生キュー', hidden: true });
 const toolbar = buildToolbar({
   onSearch: debounce((q) => onToolbarSearch(q), 150),
-  onToggleQueue: () => toggleQueue(),
+  onToggleQueue: () => toggleQueue(undefined, 'queue'),
+  onToggleLyrics: () => toggleQueue(undefined, 'lyrics'),
   onToggleSidebar: () => toggleSidebar(),
 });
 const connBanner = h('div#conn-banner', { hidden: true }, icon('refresh', 'ic-sm spin'), h('span', 'サーバーに再接続しています…'));
@@ -185,15 +192,39 @@ app.append(
   connBanner,
 );
 
-function toggleQueue(force) {
-  const show = force ?? queuePanel.hidden;
-  queuePanel.hidden = !show;
-  toolbar.queueBtn.classList.toggle('on', show);
-  localStorage.setItem('hmp-queue-open', show ? '1' : '0');
-  if (show && !queueView) {
-    queueView = new QueueView();
-    queuePanel.append(h('div.qp-head', h('span', '再生キュー'), iconButton('x', '閉じる', () => toggleQueue(false))), queueView.el);
+// 右側のパネル: 「次に再生」と「歌詞」を切り替えて表示する
+let lyricsPanel = null;
+let panelTab = localStorage.getItem('hmp-panel-tab') === 'lyrics' ? 'lyrics' : 'queue';
+const panelTabs = h('div.qp-tabs', { role: 'tablist' });
+const panelBody = h('div.qp-body');
+
+function setPanelTab(tab) {
+  panelTab = tab;
+  localStorage.setItem('hmp-panel-tab', tab);
+  for (const b of panelTabs.children) {
+    const on = b.dataset.tab === tab;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
   }
+  if (tab === 'queue' && !queueView) queueView = new QueueView();
+  if (tab === 'lyrics' && !lyricsPanel) lyricsPanel = new LyricsPanel();
+  panelBody.replaceChildren(tab === 'queue' ? queueView.el : lyricsPanel.el);
+  lyricsPanel?.setVisible(tab === 'lyrics' && !queuePanel.hidden);
+  toolbar.queueBtn.classList.toggle('on', !queuePanel.hidden && tab === 'queue');
+  toolbar.lyricsBtn.classList.toggle('on', !queuePanel.hidden && tab === 'lyrics');
+}
+
+function toggleQueue(force, tab = panelTab) {
+  const show = force ?? (queuePanel.hidden || tab !== panelTab);
+  queuePanel.hidden = !show;
+  localStorage.setItem('hmp-queue-open', show ? '1' : '0');
+  if (!panelTabs.childElementCount) {
+    for (const [key, label] of [['queue', '次に再生'], ['lyrics', '歌詞']]) {
+      panelTabs.append(h('button.qp-tab', { type: 'button', role: 'tab', dataset: { tab: key }, onclick: () => setPanelTab(key) }, label));
+    }
+    queuePanel.append(h('div.qp-head', panelTabs, iconButton('x', '閉じる', () => toggleQueue(false))), panelBody);
+  }
+  setPanelTab(tab);
 }
 
 function toggleSidebar(force) {
@@ -291,6 +322,9 @@ function render({ force = false } = {}) {
   let viewFn = VIEWS[route.name];
   if (route.name === 'settings') viewFn = settingsView;
   if (route.name === 'connect') viewFn = connectView;
+  if (route.name === 'lyrics') viewFn = lyricsEditView;
+  if (route.name === 'lyrics-review') viewFn = lyricsReviewView;
+  if (route.name === 'spotify') viewFn = spotifyView;
   if (!viewFn) {
     replaceHash(mobile ? '#/library' : '#/albums');
     return render({ force: true });
