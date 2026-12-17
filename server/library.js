@@ -96,6 +96,50 @@ function cleanGenre(g) {
 
 const DISC_DIR_RE = /^(disc|disk|cd)[\s._-]*\d+$/i;
 
+/**
+ * ファイル名の変更・移動の前後で同じ曲を対応づける（歌詞・再生回数などを引き継ぐため）
+ *   曲はファイルの場所で見分けているので、名前を変えると別の曲として読み込まれる。
+ *   消えた曲と新しく見つかった曲を、次の順で 1 対 1 に決まるものだけ組にする。
+ *   1) 同じフォルダで、先頭のトラック番号を除いたファイル名が同じ（番号の付け直し）
+ *   2) 同じアルバムのフォルダ（Disc 1 などは親）で、同じファイル名（Disc フォルダの作成・解消）
+ *   3) 曲名・歌手・アルバムのタグと長さが同じ（フォルダごとの名前の変更・移動）
+ */
+export function pairMoves(gone, fresh) {
+  const stem = (t) => path.basename(t.path, path.extname(t.path)).replace(/^\d{1,3}(?:-\d{1,3})?[\s._-]+/, '').trim().toLowerCase();
+  const keys = [
+    { key: (t) => `${normPath(path.dirname(t.path))}\u0000${stem(t)}`, tol: 2 },
+    { key: (t) => `${normPath(t.dir)}\u0000${stem(t)}`, tol: 2 },
+    { key: (t) => (t.t && t.d ? `${t.t.toLowerCase()}\u0000${(t.a || '').toLowerCase()}\u0000${(t.al || '').toLowerCase()}` : null), tol: 1 },
+  ];
+  const pairs = [];
+  const used = new Set();
+  const group = (list, key) => {
+    const m = new Map();
+    for (const t of list) {
+      if (used.has(t.id)) continue;
+      const k = key(t);
+      if (!k) continue;
+      if (!m.has(k)) m.set(k, []);
+      m.get(k).push(t);
+    }
+    return m;
+  };
+  for (const { key, tol } of keys) {
+    const before = group(gone, key);
+    const after = group(fresh, key);
+    for (const [k, as] of before) {
+      const bs = after.get(k);
+      if (as.length !== 1 || bs?.length !== 1) continue;
+      const [a, b] = [as[0], bs[0]];
+      if (a.d && b.d && Math.abs(a.d - b.d) > tol) continue;
+      pairs.push({ from: a, to: b });
+      used.add(a.id);
+      used.add(b.id);
+    }
+  }
+  return pairs;
+}
+
 async function pLimit(items, limit, fn) {
   let i = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -265,6 +309,10 @@ class Library extends EventEmitter {
           if (missingFolders.some((m) => normPath(t.path).startsWith(normPath(m)))) next.set(t.id, t);
         }
       }
+      // 消えた曲・新しく見つかった曲と、そのうち名前の変更・移動だったもの
+      const gone = [...this.tracks.values()].filter((t) => !next.has(t.id));
+      const fresh = [...next.values()].filter((t) => !this.tracks.has(t.id));
+      const moves = gone.length && fresh.length ? pairMoves(gone, fresh) : [];
       this.tracks = next;
       this.pathIndex = null;
       if (changed) {
@@ -272,8 +320,10 @@ class Library extends EventEmitter {
         this.buildIndexes();
         await this.saveCache();
       }
-      log(`スキャン完了: ${next.size} 曲 (解析 ${total}, 削除 ${removed}) ${((Date.now() - started) / 1000).toFixed(1)}秒`);
+      const movedNote = moves.length ? `, 名前の変更・移動 ${moves.length}` : '';
+      log(`スキャン完了: ${next.size} 曲 (解析 ${total}, 削除 ${removed}${movedNote}) ${((Date.now() - started) / 1000).toFixed(1)}秒`);
       this.setProgress(null);
+      if (gone.length || fresh.length) this.emit('changes', { moves, gone, fresh });
       this.emit('scanned', { changed, version: this.version, missingFolders });
     } finally {
       this.scanning = false;

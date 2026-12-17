@@ -3,7 +3,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { LRC_MARK, buildLrcFile } from './text.js';
-import { library } from '../library.js';
+import { library, AUDIO_EXT } from '../library.js';
 
 export const lrcPathOf = (trackPath) => path.join(path.dirname(trackPath), `${path.basename(trackPath, path.extname(trackPath))}.lrc`);
 
@@ -40,4 +40,25 @@ export async function syncLrcFile(track, rec) {
   await fsp.writeFile(tmp, text, 'utf8');
   await fsp.rename(tmp, file);
   return 'written';
+}
+
+/**
+ * 曲ファイルの名前の変更・移動・削除のあとに、もとの場所に残ったこのアプリの .lrc を片づける
+ *   同じ名前の曲ファイル（拡張子違い）がまだあれば、その曲の .lrc なので残す
+ * @returns {Promise<boolean>} 消したら true
+ */
+export async function removeStaleLrc(trackPath) {
+  const file = lrcPathOf(trackPath);
+  let text;
+  try {
+    text = await fsp.readFile(file, 'utf8');
+  } catch {
+    return false;
+  }
+  if (!isOwnLrc(text)) return false;
+  const base = file.slice(0, -'.lrc'.length);
+  for (const ext of AUDIO_EXT) if (library.findByPath(base + ext)) return false;
+  library.noteOwnWrite(path.dirname(file));
+  await fsp.rm(file, { force: true });
+  return true;
 }

@@ -93,6 +93,18 @@ class AiService extends EventEmitter {
     this.emitStatus();
   }
 
+  /** 指定した曲の待ちを取り消す（曲ファイルの名前が変わった・消えたとき） */
+  drop(ids) {
+    const keep = [];
+    for (const j of this.queue) {
+      if (ids.has(j.id)) j.resolvers.forEach((r) => r.reject(Object.assign(new Error('取り消しました'), { cancelled: true })));
+      else keep.push(j);
+    }
+    if (keep.length === this.queue.length) return;
+    this.queue = keep;
+    this.emitStatus();
+  }
+
   emitStatus() {
     // 解析が続いている間はスリープさせない
     keepAwake('ai', !!(this.current || this.queue.length));
