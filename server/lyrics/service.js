@@ -16,6 +16,7 @@ import {
 
 const DIR = path.join(DATA_DIR, 'lyrics');
 const INDEX_FILE = path.join(DIR, 'index.json');
+const JOBS_FILE = path.join(DATA_DIR, 'lyrics-jobs.json'); // まとめて処理が動いていたか（起動し直したら再開する）
 fs.mkdirSync(DIR, { recursive: true });
 
 const ACCEPT = 70; // これ以上なら自動で採用
@@ -138,9 +139,19 @@ class LyricsService extends EventEmitter {
     this.indexTimer = null;
     this.lrcChain = Promise.resolve(); // .lrc の書き出しは 1 件ずつ
     this.lrcSweeping = false;
+    this.savedJobs = null; // 最後に保存した「まとめて処理が動いているか」
+    this.resumed = false; // 起動後、前回のまとめて処理を再開し終えたか（それまでは保存しない）
+    this.closing = false;
   }
 
   init() {
+    try {
+      this.savedJobs = JSON.parse(fs.readFileSync(JOBS_FILE, 'utf8'));
+    } catch {
+      this.savedJobs = { batch: false, aiBatch: false };
+    }
+    // 起動直後の読み直しが終わってから、前回止まったまとめて処理を続きから再開する
+    library.once('scanned', () => setTimeout(() => this.resumeJobs(), 3000));
     try {
       const raw = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8'));
       for (const [id, s] of Object.entries(raw)) this.index.set(id, s);
@@ -806,7 +817,47 @@ class LyricsService extends EventEmitter {
   }
 
   emitJobs() {
+    this.saveJobs();
     this.emit('jobs', this.jobs());
+  }
+
+  /** まとめて処理が動いているかを保存する（PC の再起動などでサーバーが止まっても、次の起動で再開するため） */
+  saveJobs() {
+    if (!this.resumed || this.closing) return;
+    const now = { batch: !!this.batch.running, aiBatch: !!this.aiBatch.running };
+    if (this.savedJobs?.batch === now.batch && this.savedJobs?.aiBatch === now.aiBatch) return;
+    this.savedJobs = now;
+    try {
+      writeJsonAtomic(JOBS_FILE, now);
+    } catch (e) {
+      log('まとめて処理の状態を保存できません', e.message);
+    }
+  }
+
+  /** 前回の起動で動いていたまとめて処理を、続きから再開する */
+  resumeJobs() {
+    if (this.resumed) return;
+    this.resumed = true;
+    const saved = this.savedJobs || {};
+    // 起動してすぐ「開始」が押されていたら、それに任せる
+    if ((saved.batch || saved.aiBatch) && !this.batch.running && !this.aiBatch.running) {
+      try {
+        if (saved.aiBatch && ai.available) this.startAiBatch();
+        else this.startBatch();
+      } catch (e) {
+        log('まとめて処理を再開できません', e.message);
+      }
+      if (this.batch.running || this.aiBatch.running) {
+        log(`前回の続きから、まとめて処理を再開しました（ネットで探す ${this.batch.total} 曲 / AI 解析 ${ai.status().queued} 件）`);
+      }
+    }
+    this.saveJobs();
+  }
+
+  /** サーバーを止めるとき: 止める途中の状態（AI の待ちの取り消しなど）は保存しない */
+  shutdown() {
+    this.closing = true;
+    this.flushIndex();
   }
 }
 

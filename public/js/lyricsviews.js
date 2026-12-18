@@ -380,6 +380,7 @@ export function lyricsReviewView(route) {
               : ai?.queued ? `順番待ち ${ai.queued} 件` : '見つからなかった曲のボーカル判定・書き起こしと、タイミング合わせを行います（未確認の曲はネットで探してから）。1 曲に数分かかるので、夜間などにどうぞ')),
         host && aiAvailable ? h('button.btn.small', { type: 'button', onclick: () => api.post('/api/lyrics/batch', { action: aiB?.running || ai?.queued ? 'ai-stop' : 'ai-start' }).then((j) => { jobs = j; renderBatch(); toast(aiB?.running || ai?.queued ? '停止しました' : 'AI 解析を開始しました'); }).catch((e) => toast(e.message)) }, aiB?.running || ai?.queued ? '停止' : '開始') : null),
       !host ? h('div.dim.small.pad', 'まとめて処理の開始・停止はサーバーの PC から行えます') : null,
+      host && (b?.running || aiB?.running) ? h('div.dim.small.pad', 'PC の再起動などでサーバーが止まっても、次に起動したときに続きから自動で再開します') : null,
     );
   };
 
