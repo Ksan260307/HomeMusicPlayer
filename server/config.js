@@ -26,6 +26,7 @@ const DEFAULTS = {
     sources: { lrclib: true, vocadb: true, utanet: false, jlyric: true },
     aiAuto: true, // 再生中・次に再生する曲を自動で AI 解析する
     writeLrc: false, // 曲と同じフォルダに .lrc ファイルも保存する
+    instArtists: [], // この歌手の曲は歌詞を探さずインストとして扱う（ギタリスト・ピアニストなど）
   },
   // Spotify 連携（Client ID は Spotify の開発者ページで作成）
   spotify: { clientId: '' },
@@ -105,6 +106,9 @@ class Config {
         sources,
         aiAuto: typeof patch.lyrics.aiAuto === 'boolean' ? patch.lyrics.aiAuto : cur.aiAuto,
         writeLrc: typeof patch.lyrics.writeLrc === 'boolean' ? patch.lyrics.writeLrc : cur.writeLrc,
+        instArtists: Array.isArray(patch.lyrics.instArtists)
+          ? [...new Set(patch.lyrics.instArtists.map((a) => String(a).trim().slice(0, 100)).filter(Boolean))].slice(0, 300)
+          : cur.instArtists,
       };
     }
     if (patch.spotify && typeof patch.spotify === 'object' && typeof patch.spotify.clientId === 'string') {

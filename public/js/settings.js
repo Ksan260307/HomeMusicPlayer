@@ -265,6 +265,11 @@ export function settingsView() {
       }
     };
     const srcRow = (key, label, desc) => settingRow(label, toggle(!!l?.sources?.[key], label, (v) => saveLyrics({ sources: { [key]: v } })), desc);
+    const instInput = h('input.input', { type: 'text', value: (l?.instArtists || []).join('、'), placeholder: '例: 押尾コータロー', 'aria-label': 'インストとして扱う歌手', disabled: !host });
+    instInput.addEventListener('change', () => {
+      const list = instInput.value.split(/[、,，\n]/).map((s) => s.trim()).filter(Boolean);
+      saveLyrics({ instArtists: list }).then(() => { instInput.value = (cfg?.lyrics?.instArtists || []).join('、'); });
+    });
     card.replaceChildren(
       settingRow('歌詞の確認・まとめて処理', h('a.btn', { href: '#/lyrics-review' }, icon('lyrics'), h('span', '開く')), '見つからなかった曲や、判定に自信のない曲をまとめて確認します'),
       srcRow('lrclib', 'LRCLIB から取得', '時刻つき（流れる）歌詞の公開データベース'),
@@ -273,6 +278,7 @@ export function settingsView() {
       srcRow('utanet', '歌ネットから取得', '現在、自動での取得が制限されているため通常はオフにしてください'),
       settingRow('AI で自動解析', toggle(!!l?.aiAuto, 'AI で自動解析', (v) => saveLyrics({ aiAuto: v })), '再生中・次に再生する曲で、歌詞が見つからない・タイミングがないときに AI で解析します（PC の負荷が上がります）'),
       settingRow('.lrc ファイルも保存', toggle(!!l?.writeLrc, '.lrc ファイルも保存', (v) => saveLyrics({ writeLrc: v })), '時刻つきの歌詞を、曲と同じフォルダに .lrc ファイルでも保存します。他のプレイヤーやスマホの音楽アプリでも歌詞を表示できます。このアプリが作った .lrc だけを更新し、もとからある .lrc には触りません'),
+      settingRow('インストとして扱う歌手', instInput, 'この歌手の曲は歌詞を探さず、AI でも解析しません（ギタリスト・ピアニストなど）。「、」で区切って複数書けます。歌手名が「A with B」「A feat. B」の曲は A の曲として扱います。曲ごとに種類を手で変えた曲は、そちらが優先です'),
       settingRow('AI 解析', h('span', { class: aiOk ? 'ok-text' : 'dim' }, aiOk ? '使えます' : 'セットアップされていません'),
         aiOk ? 'ボーカル判定・歌詞の書き起こし・タイミング合わせ（CPU で動くため 1 曲に数十秒〜数分）'
           : 'scripts\\setup-ai.ps1 を実行すると使えるようになります（約 3GB のダウンロード）'),
