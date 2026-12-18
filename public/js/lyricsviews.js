@@ -92,6 +92,7 @@ export function lyricsEditView(route) {
         h('label.le-lock', { title: '自動取得や AI 解析で上書きしないようにします' },
           h('span.switch', h('input', { type: 'checkbox', checked: !!rec?.locked, onchange: (e) => lyricsStore.save(id, { locked: e.target.checked }).then(() => toast(e.target.checked ? '保護しました' : '保護を外しました')).catch((er) => toast(er.message)) }), h('span')),
           h('span', '保護'))),
+      rec?.kindBy === 'artist' ? h('p.dim.small', '設定の「インストとして扱う歌手」に入っている歌手の曲なので、インストとして扱っています。歌が入っている曲なら、種類で「歌もの」を選ぶと歌詞を探します') : null,
       h('div.le-row.wrap',
         h('button.btn.small', { type: 'button', disabled: !!rec?.locked, onclick: () => lyricsStore.action(id, 'refetch').then(() => toast('歌詞を探し直しています')).catch((e) => toast(e.message)) }, icon('refresh', 'ic-sm'), h('span', 'ネットで探し直す')),
         aiOk ? [

@@ -365,9 +365,12 @@ async function handleApi(req, res, url, info) {
     }
     const spBefore = config.get('spotify')?.clientId || '';
     const lrcBefore = config.lyrics.writeLrc;
+    const instBefore = config.lyrics.instArtists;
     config.update(body);
     // .lrc の書き出しをオンにしたら、今ある歌詞をまとめて書き出す
     if (config.lyrics.writeLrc && !lrcBefore) lyrics.exportLrcAll();
+    // 「インストとして扱う歌手」を変えたら、今ある曲にも当てはめる
+    if (JSON.stringify(config.lyrics.instArtists) !== JSON.stringify(instBefore)) lyrics.applyInstArtists(instBefore);
     // Client ID を変えたら、以前のアプリでのログインは使えないので消す
     if ((config.get('spotify')?.clientId || '') !== spBefore) spotify.logout();
     if (JSON.stringify(config.get('musicFolders')) !== before) {

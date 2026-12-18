@@ -10,7 +10,7 @@ import { keepAwake } from '../keepawake.js';
 import { syncLrcFile, removeStaleLrc } from './lrcfile.js';
 import { fromLocalFiles, fromLrclib, fromVocadb, fromUtanet, fromJlyric } from './sources.js';
 import {
-  normKey, cleanTitle, primaryArtist, parseFileName, videoIds, isInstrumentalTitle, hasVocalHint, hasInstHint,
+  normKey, cleanTitle, primaryArtist, otherArtists, parseFileName, videoIds, isInstrumentalTitle, hasVocalHint, hasInstHint,
   isSoundtrackAlbum, isInstArrangement, looksVocaloid, plainToLines,
 } from './text.js';
 
@@ -89,6 +89,7 @@ export function searchInfo(track) {
     title: cleanTitle(rawTitle),
     artist: primaryArtist(artist),
     fullArtist: artist,
+    coArtists: otherArtists(artist),
     album,
     genre: track.g || '',
     duration: track.d || 0,
@@ -98,6 +99,23 @@ export function searchInfo(track) {
     instArrange: isInstArrangement(album, path.basename(track.dir || path.dirname(track.path))),
   };
 }
+
+/**
+ * 設定「インストとして扱う歌手」に当てはまる曲か調べる関数を作る
+ *   最初に書かれた歌手名で比べる（「A with B」「A feat. B」は A の曲、「B feat. A」は B の曲）
+ */
+export function instArtistMatcher(list = config.lyrics.instArtists) {
+  const keys = new Set((list || []).map(normKey).filter(Boolean));
+  if (!keys.size) return () => false;
+  return (track) => {
+    // 曲の歌手名を優先し、無いときだけアルバムの歌手名で
+    const a = [track?.a, track?.aa].find((x) => x && !UNKNOWN_ARTISTS.test(x.trim()));
+    return !!a && keys.has(normKey(primaryArtist(a)));
+  };
+}
+
+/** 曲の種類を、取得や AI 解析では変えないもの（手で決めた・設定の歌手で決まる） */
+const fixedKind = (rec) => rec?.kindBy === 'manual' || rec?.kindBy === 'artist';
 
 /** 歌詞の記録の手間のかかり具合（同じ曲に 2 つあるとき、大きいほうを残す） */
 export function recordWorth(r) {
@@ -401,8 +419,16 @@ class LyricsService extends EventEmitter {
     rec.error = null;
     rec.candidates = [];
 
-    // 歌詞なしと手で決めた曲・曲名でインストとわかる曲
+    // 歌詞なしと手で決めた曲・設定でインストとして扱う歌手の曲・曲名でインストとわかる曲
     if (rec.kindBy === 'manual' && rec.kind !== 'vocal') return this.write({ ...rec, status: 'inst', lines: [] });
+    if (rec.kindBy !== 'manual' && instArtistMatcher()(track)) {
+      return this.write({ ...rec, status: 'inst', kind: 'inst', kindBy: 'artist', lines: [], source: null, timing: null });
+    }
+    if (rec.kindBy === 'artist') {
+      // 設定から外した歌手の曲: 種類を決め直す
+      rec.kind = 'unknown';
+      rec.kindBy = null;
+    }
     if (rec.kindBy !== 'manual' && isInstrumentalTitle(info.rawTitle)) {
       return this.write({ ...rec, status: 'inst', kind: 'inst', kindBy: 'title', lines: [], source: null });
     }
@@ -432,25 +458,39 @@ class LyricsService extends EventEmitter {
     const fns = { lrclib: fromLrclib, vocadb: fromVocadb, utanet: fromUtanet, jlyric: fromJlyric };
     const found = [];
     const errors = [];
-    if (info.title) {
+    // 手で「歌もの」にした曲では、歌詞サイトの「インスト」の登録は使わない
+    const wantVocal = rec.kindBy === 'manual' && rec.kind === 'vocal';
+    const isUsable = (c) => c.lines.length || (c.instrumental && !wantVocal);
+    const search = async (q, note) => {
       for (const name of order) {
         if (!src[name]) continue;
         // VocaDB はボカロらしくない曲では最後の手段（見つかっていなければ）
         if (name === 'vocadb' && !info.vocaloid && !info.videoIds.length && found.some((c) => c.score >= REVIEW)) continue;
         // 時刻つきの歌詞は LRCLIB と曲ファイルだけ。十分な候補があれば残りのサイトは見に行かない
-        const good = found.filter((c) => c.score >= ACCEPT && (c.lines.length || c.instrumental));
+        const good = found.filter((c) => c.score >= ACCEPT && isUsable(c));
         if (good.some((c) => c.synced || c.instrumental)) break;
         if (good.length && name !== 'lrclib') break;
         try {
-          const list = await fns[name](info);
-          for (const c of list) found.push({ ...c, ...scoreCandidate(info, c) });
+          const list = await fns[name](q);
+          for (const c of list) {
+            const s = scoreCandidate(q, c);
+            found.push({ ...c, score: s.score, reasons: note ? [...s.reasons, note] : s.reasons });
+          }
         } catch (e) {
           if (!e.blocked) errors.push(`${name}: ${e.message}`);
         }
       }
+    };
+    if (info.title) {
+      await search(info);
+      // 最初の歌手名で見つからなければ、共演の歌手名でも探す（「A with B」で B が歌っている曲など）
+      for (const co of info.coArtists) {
+        if (found.some((c) => c.score >= REVIEW && isUsable(c))) break;
+        await search({ ...info, artist: co }, `共演の歌手名（${co}）で検索`);
+      }
     }
 
-    const usable = found.filter((c) => c.lines.length || c.instrumental).sort((a, b) => b.score - a.score || Number(!!b.synced) - Number(!!a.synced));
+    const usable = found.filter(isUsable).sort((a, b) => b.score - a.score || Number(!!b.synced) - Number(!!a.synced));
     const accepted = usable.filter((c) => c.score >= ACCEPT);
     const best = accepted.find((c) => c.synced || c.instrumental) || accepted[0];
     if (best) {
@@ -494,6 +534,8 @@ class LyricsService extends EventEmitter {
     }
     rec.ai = null;
     this.write(rec);
+    // 歌詞が見つかったので、順番待ちの AI 解析（ボーカル判定・書き起こし）は取り消す
+    ai.drop(new Set([rec.id]));
     const aiPrio = this.aiPrio(prio);
     if (rec.status === 'plain' && aiPrio != null) this.runAi(rec.id, 'align', aiPrio);
     return rec;
@@ -520,7 +562,8 @@ class LyricsService extends EventEmitter {
     const rec = this.read(id) || this.blank(id);
     const args = this.aiArgs(task, track, rec);
     if (!args) return null;
-    rec.ai = { state: 'queued', task, at: Date.now() };
+    const at = Date.now();
+    rec.ai = { state: 'queued', task, at };
     this.write(rec);
     const onStart = (st) => {
       if (st.running?.id === id && st.running.task === task) {
@@ -538,6 +581,8 @@ class LyricsService extends EventEmitter {
       .catch((e) => {
         const r = this.read(id);
         if (!r) return;
+        // 取り消したときは、そのあとに予約し直した解析の状態を消さない
+        if (e.cancelled && r.ai?.at !== at) return;
         r.ai = e.cancelled ? null : { state: 'failed', task, error: e.message, at: Date.now() };
         this.write(r);
       })
@@ -577,7 +622,7 @@ class LyricsService extends EventEmitter {
     rec.ai = { state: 'done', task, at: Date.now() };
     if (task === 'detect') {
       rec.detect = result;
-      if (rec.kindBy !== 'manual' && rec.kindBy !== 'lyrics') {
+      if (!fixedKind(rec) && rec.kindBy !== 'lyrics') {
         const c = this.classify(track, result);
         rec.kind = c.kind;
         rec.kindBy = 'ai';
@@ -595,7 +640,8 @@ class LyricsService extends EventEmitter {
       return;
     }
     if (task === 'transcribe') {
-      if (rec.locked) return this.write(rec);
+      // 待っている間にインスト・声だけと決まった曲には、聞き取った言葉を入れない
+      if (rec.locked || (fixedKind(rec) && rec.kind !== 'vocal')) return this.write(rec);
       const lines = sanitizeLines(result.lines || []).filter((l) => l.text.trim());
       if (lines.length >= 2) {
         rec.lines = lines;
@@ -664,6 +710,8 @@ class LyricsService extends EventEmitter {
     if (typeof body.locked === 'boolean') rec.locked = body.locked;
     rec.ai = rec.ai?.state === 'failed' ? null : rec.ai;
     this.write(rec);
+    // インスト・声だけにした曲の、順番待ちの AI 解析は取り消す
+    if (body.kind === 'inst' || body.kind === 'novox') ai.drop(new Set([id]));
     if (body.kind === 'vocal' && !rec.lines.length && !rec.locked) this.enqueue(id, PRIORITY.user, true);
     return rec;
   }
@@ -694,6 +742,41 @@ class LyricsService extends EventEmitter {
     if (rec?.locked) throw Object.assign(new Error('保護されています。保護を外してから取得し直してください'), { status: 409 });
     this.enqueue(id, PRIORITY.user, true);
     return { ok: true };
+  }
+
+  /**
+   * 設定「インストとして扱う歌手」を、今ある曲に当てはめる
+   *   手で種類を決めた・保護した・歌詞を直した曲はそのまま。設定から外した歌手の曲は探し直す
+   */
+  applyInstArtists(before = []) {
+    const isNow = instArtistMatcher(config.lyrics.instArtists);
+    const wasBefore = instArtistMatcher(before);
+    const dropIds = new Set();
+    let on = 0;
+    let off = 0;
+    for (const track of library.tracks.values()) {
+      const now = isNow(track);
+      if (!now && !wasBefore(track)) continue;
+      const rec = this.read(track.id);
+      if (now) {
+        if (rec && (rec.kindBy === 'manual' || rec.locked || rec.edited)) continue;
+        if (rec?.kindBy === 'artist' && rec.status === 'inst') continue;
+        const base = rec || this.blank(track.id);
+        this.write({ ...base, status: 'inst', kind: 'inst', kindBy: 'artist', lines: [], source: null, sourceUrl: null, timing: null, candidates: [], error: null, ai: null, checkedAt: Date.now() });
+        dropIds.add(track.id);
+        on++;
+      } else if (rec?.kindBy === 'artist') {
+        this.write({ ...rec, status: 'none', kind: 'unknown', kindBy: null });
+        // まとめて処理の数には入れず、ふだんの取得より後に探す
+        this.enqueue(track.id, PRIORITY.batch + 1, true);
+        off++;
+      }
+    }
+    // ネット検索の順番待ちはそのまま（順番が来ても、設定を見てすぐ終わる）
+    if (dropIds.size) ai.drop(dropIds);
+    if (on || off) log(`「インストとして扱う歌手」を当てはめました: インストにした曲 ${on} / 探し直す曲 ${off}`);
+    this.emitJobs();
+    return { on, off };
   }
 
   // ---------------------------------------------------------------- 一覧・まとめて処理

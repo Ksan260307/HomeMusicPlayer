@@ -30,7 +30,7 @@ export function cleanTitle(title) {
   t = t.replace(/\s*\[[A-Za-z0-9_-]{11}\]\s*$/, ''); // yt-dlp の [動画ID]
   t = t.replace(/\b(?:sm|nm|so)\d{5,}\b/gi, '');
   t = t.replace(DECOR, ' ');
-  t = t.replace(/\s+(?:feat|ft)\.?\s+.+$/i, '');
+  t = t.replace(/\s+(?:feat(?:uring)?|ft)(?:\.\s*|\s+).+$/i, ''); // 「曲名 feat. 歌手」「曲名 feat.歌手」
   t = t.replace(/\s*[-‐－～~]\s*(?:tv\s*size|short\s*ver(?:sion)?\.?|full\s*ver(?:sion)?\.?|instrumental|off\s*vocal)\s*[-‐－～~]?\s*$/i, '');
   t = t.replace(/^\s*\d{1,3}\s*[.\-_ ]\s*(?=\S)/, ''); // 先頭のトラック番号
   return t.replace(/\s+/g, ' ').trim();
@@ -40,8 +40,20 @@ export function cleanTitle(title) {
 export function primaryArtist(artist) {
   let a = nfkc(artist).trim();
   a = a.replace(/\s*[(（\[]?\s*(?:feat|ft|featuring|with|vo|cv)\.?\s.*$/i, '');
-  a = a.replace(/\s*(?:×|x|&|,|、|\/)\s*.+$/i, (m) => (a.length > 2 ? '' : m));
+  // 「x」は前後に空白があるときだけ区切り（EXPO・fox capture plan などの名前の途中の x は残す）
+  a = a.replace(/\s*(?:×|&|,|、|\/)\s*.+$|\s+x\s+.+$/i, (m) => (a.length > 2 ? '' : m));
   return a.trim();
+}
+
+/** 「A with B」「A feat. B & C」の、最初の歌手 A 以外（歌っているのが共演者の曲を探すため） */
+export function otherArtists(artist) {
+  const a = nfkc(artist || '').trim();
+  const main = normKey(primaryArtist(a));
+  const parts = a
+    .split(/\s*[(（\[]?\s*\b(?:feat|ft|featuring|with|vo|cv)\b\.?\s+|\s*(?:×|&|,|、|\/)\s*|\s+x\s+/i)
+    .map((s) => s.replace(/^[\s(（\[]+|[\s)）\]]+$/g, '').trim())
+    .filter((s) => s && normKey(s) && normKey(s) !== main);
+  return [...new Set(parts)].slice(0, 2);
 }
 
 /** ファイル名から「歌手 - 曲名」などを読み取る */
