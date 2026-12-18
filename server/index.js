@@ -521,7 +521,7 @@ function shutdown() {
   log('サーバーを停止します');
   try {
     store.flush();
-    lyrics.flushIndex();
+    lyrics.shutdown();
   } catch {
     /* 無視 */
   }
