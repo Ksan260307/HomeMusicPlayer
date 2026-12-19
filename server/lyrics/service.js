@@ -834,7 +834,9 @@ class LyricsService extends EventEmitter {
     let n = 0;
     for (const id of library.tracks.keys()) {
       const s = this.index.get(id);
-      if (!s || s.lk || s.ai === 'queued' || s.ai === 'running' || s.ai === 'failed') continue;
+      // 「待ち」「解析中」の印が残っていても AI の順番待ちに無い曲は、予約し直す
+      // （解析の途中で曲のドライブが外れると、失敗を記録できずに印だけが残る）
+      if (!s || s.lk || s.ai === 'failed' || ai.isQueued(id)) continue;
       const missing = s.s === 'none' || s.s === 'error';
       if (s.s === 'plain' && !s.tm) {
         this.runAi(id, 'align', PRIORITY.batch);
