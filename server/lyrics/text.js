@@ -79,8 +79,9 @@ export function videoIds(...texts) {
 }
 
 // ------------------------------------------------------------ インスト / ボーカルのヒント
-/** 曲名だけでインストと言い切れるもの */
-const INST_TITLE = /(?:\binstrumental\b|\binst\b\.?|\boff[\s-]?vocal\b|\bkaraoke\b|\bbacking\s*track\b|オフ\s*ボーカル|オフボ|インスト(?:ゥルメンタル)?|カラオケ)/i;
+/** 曲名だけでインストと言い切れるもの
+ *  「メインストリート」「インストール」の中の「インスト」や、「カラオケNo.1」のように曲名の頭にある「カラオケ」は数えない */
+const INST_TITLE = /(?:\binstrumental\b|\binst\b\.?|\boff[\s-]?vocal\b|(?<=.)\bkaraoke\b|\bbacking\s*track\b|オフ\s*ボーカル|オフボ|インスト(?![リー])(?:ゥルメンタル)?|(?<=.)カラオケ)/i;
 export const isInstrumentalTitle = (title) => INST_TITLE.test(nfkc(title));
 
 /** 歌ものらしさのヒント（主題歌・OP/ED・歌い手の表記など） */

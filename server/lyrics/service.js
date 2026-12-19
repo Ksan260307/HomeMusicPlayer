@@ -466,9 +466,10 @@ class LyricsService extends EventEmitter {
         // VocaDB はボカロらしくない曲では最後の手段（見つかっていなければ）
         if (name === 'vocadb' && !info.vocaloid && !info.videoIds.length && found.some((c) => c.score >= REVIEW)) continue;
         // 時刻つきの歌詞は LRCLIB と曲ファイルだけ。十分な候補があれば残りのサイトは見に行かない
+        // （LRCLIB の「インスト」の登録は歌ものにも付いていることがあるので、それだけでは探すのをやめない）
         const good = found.filter((c) => c.score >= ACCEPT && isUsable(c));
-        if (good.some((c) => c.synced || c.instrumental)) break;
-        if (good.length && name !== 'lrclib') break;
+        if (good.some((c) => c.synced)) break;
+        if (good.some((c) => !c.instrumental) && name !== 'lrclib') break;
         try {
           const list = await fns[name](q);
           for (const c of list) {
@@ -491,7 +492,9 @@ class LyricsService extends EventEmitter {
 
     const usable = found.filter(isUsable).sort((a, b) => b.score - a.score || Number(!!b.synced) - Number(!!a.synced));
     const accepted = usable.filter((c) => c.score >= ACCEPT);
-    const best = accepted.find((c) => c.synced || c.instrumental) || accepted[0];
+    // 歌詞のある候補を先に。LRCLIB の「インスト」の登録は、ほかのサイトにも歌詞がないときだけ使う
+    const withLines = accepted.filter((c) => !c.instrumental);
+    const best = withLines.find((c) => c.synced) || withLines[0] || accepted[0];
     if (best) {
       if (best.instrumental && rec.kindBy !== 'manual') {
         return this.write({ ...rec, status: 'inst', kind: 'inst', kindBy: 'lrclib', lines: [], source: 'lrclib', sourceUrl: best.url });
