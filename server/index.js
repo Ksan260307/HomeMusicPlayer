@@ -423,7 +423,7 @@ async function handleApi(req, res, url, info) {
     if (m[2] === 'accept') return sendJson(req, res, 200, { lyrics: lyrics.accept(id, Number(body.index) || 0) });
     if (m[2] === 'reject') return sendJson(req, res, 200, { lyrics: lyrics.reject(id, Number(body.index) || 0) });
     if (!ai.available) throw httpError(409, 'AI 解析の環境がありません（README の「AI 解析のセットアップ」を参照）');
-    const task = ['detect', 'transcribe', 'align'].includes(body.task) ? body.task : 'detect';
+    const task = ['detect', 'align'].includes(body.task) ? body.task : 'detect';
     lyrics.runAi(id, task, PRIORITY.user);
     return sendJson(req, res, 202, { ok: true, lyrics: lyrics.read(id) });
   }
