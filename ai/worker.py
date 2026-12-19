@@ -2,7 +2,6 @@
 
 サーバー（server/ai.js）と標準入出力で JSON を 1 行ずつやりとりします。
   detect     … 曲のいくつかの場所を聞いて、歌っているか（ボーカル判定）を調べる（PANNs）
-  transcribe … 歌詞を書き起こす（faster-whisper）
   align      … 時刻のない歌詞を曲に合わせて、各行の開始時刻を求める
 モデルは初回に data/ai-models へダウンロードします。
 """
@@ -22,7 +21,6 @@ sys.stdout = sys.stderr
 
 MODELS = Path(os.environ.get('HMP_MODELS_DIR', 'data/ai-models')).resolve()
 THREADS = int(os.environ.get('HMP_THREADS', '3'))
-TRANSCRIBE_MODEL = os.environ.get('HMP_WHISPER_MODEL', 'large-v3-turbo')
 ALIGN_MODEL = os.environ.get('HMP_ALIGN_MODEL', 'small')
 
 # PANNs はホームフォルダにモデルを置く作りなので、ホームを data/ai-models/home に向ける
@@ -204,35 +202,6 @@ HALLUCINATIONS = re.compile(r'(ご視聴ありがとうございました|チャ
 JA = re.compile(r'[぀-ヿ一-鿿]')
 
 
-def build_lines(words, lang):
-    """単語の並び → 歌詞の行（間が空いたところ・長くなったところで区切る）"""
-    max_len = 22 if lang == 'ja' else 42
-    lines, cur, start, last_end = [], '', None, None
-    for w in words:
-        text = w['word']
-        if not text.strip():
-            continue
-        gap = (w['start'] - last_end) if last_end is not None else 0
-        if cur and (gap > 0.7 or (len(cur) >= max_len and (lang != 'ja' or re.search(r'[、。!?！？\s]$', cur) or gap > 0.25)) or w.get('seg_start')):
-            lines.append({'t': round(start, 2), 'text': cur.strip()})
-            cur, start = '', None
-        if start is None:
-            start = w['start']
-        cur += text
-        last_end = w['end']
-    if cur.strip():
-        lines.append({'t': round(start, 2), 'text': cur.strip()})
-    # 同じ行が何度も続くのは Whisper のくり返し（歌の繰り返しは 4 回まで許す）
-    out, run = [], 0
-    for l in lines:
-        if HALLUCINATIONS.search(l['text']):
-            continue
-        run = run + 1 if out and out[-1]['text'] == l['text'] else 1
-        if run <= 4:
-            out.append(l)
-    return out
-
-
 def run_whisper(model_name, path, msg_id, language=None, prompt=None, word_timestamps=True):
     model = whisper(model_name)
     segments, info = model.transcribe(
@@ -259,12 +228,6 @@ def run_whisper(model_name, path, msg_id, language=None, prompt=None, word_times
             send({'id': msg_id, 'progress': round(min(0.99, seg.end / info.duration), 3)})
             last_report = now
     return words, info
-
-
-def transcribe(path, _id=None, **_):
-    words, info = run_whisper(TRANSCRIBE_MODEL, path, _id)
-    lang = info.language or 'ja'
-    return {'lines': build_lines(words, lang), 'language': lang, 'model': TRANSCRIBE_MODEL}
 
 
 # ---------------------------------------------------------------- 歌詞のタイミング合わせ
@@ -391,7 +354,7 @@ def align(path, lines, _id=None, **_):
 
 
 # ---------------------------------------------------------------- メインループ
-COMMANDS = {'detect': detect, 'transcribe': transcribe, 'align': align}
+COMMANDS = {'detect': detect, 'align': align}
 
 
 def main():

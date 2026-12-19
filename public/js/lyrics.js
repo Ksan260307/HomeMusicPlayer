@@ -9,7 +9,7 @@ export const SOURCE_LABELS = {
   file: '曲ファイル（.lrc）', tag: '曲ファイル（タグ）', lrclib: 'LRCLIB', vocadb: 'VocaDB', utanet: '歌ネット', jlyric: 'J-Lyric', ai: 'AI 書き起こし', manual: '手入力',
 };
 export const KIND_LABELS = { vocal: '歌もの', novox: '声のみ（歌詞なし）', inst: 'インスト', unknown: '判定不明' };
-export const TASK_LABELS = { detect: 'ボーカルを判定', transcribe: '歌詞を書き起こし', align: 'タイミングを合わせ' };
+export const TASK_LABELS = { detect: 'ボーカルを判定', align: 'タイミングを合わせ' };
 
 // ------------------------------------------------------------ ルビ（漢字(よみ)）
 const RUBY = /([一-鿿々〆ヵヶ]+)[(（]([ぁ-ゖァ-ヺー]+)[)）]/g;
@@ -300,7 +300,6 @@ export class LyricsPanel {
           h('button.btn.small', { type: 'button', onclick: () => this.setKind('vocal') }, '歌もの'),
           h('button.btn.small', { type: 'button', onclick: () => this.setKind('inst') }, 'インスト'),
         ] : null,
-        d.aiAvailable && !unknown ? h('button.btn.small.primary', { type: 'button', onclick: () => this.ai(rec?.kind === 'vocal' ? 'transcribe' : 'detect') }, icon('sparkle', 'ic-sm'), h('span', 'AI で書き起こす')) : null,
         h('button.btn.small', { type: 'button', onclick: () => go(`#/lyrics/${enc(t.id)}`) }, '歌詞を入力'),
         h('button.btn.small', { type: 'button', onclick: () => lyricsStore.action(t.id, 'refetch').then(() => toast('もう一度探しています')).catch((e) => toast(e.message)) }, '再検索'))));
   }
@@ -343,7 +342,7 @@ export function sourceCredit(rec) {
   const label = SOURCE_LABELS[rec.source] || rec.source;
   const timing = rec.timing === 'ai' ? '（タイミング: AI）' : rec.timing === 'manual' ? '（タイミング: 手動）' : '';
   return h('div.ly-credit',
-    rec.source === 'ai' ? '歌詞: AI 書き起こし（誤りを含むことがあります）' : rec.sourceUrl ? ['歌詞: ', h('a', { href: rec.sourceUrl, target: '_blank', rel: 'noopener noreferrer' }, label)] : `歌詞: ${label}`,
+    rec.sourceUrl ? ['歌詞: ', h('a', { href: rec.sourceUrl, target: '_blank', rel: 'noopener noreferrer' }, label)] : `歌詞: ${label}`,
     timing,
     rec.edited ? ' · 編集済み' : '',
     rec.locked ? [' · ', icon('lock', 'ic-xs'), '保護'] : '');

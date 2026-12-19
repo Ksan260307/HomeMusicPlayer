@@ -1,6 +1,5 @@
 // AI 解析（Python のワーカー）の管理
 //   - ボーカル判定: 曲のいくつかの場所を聞いて「歌っているか」を判定（PANNs）
-//   - 書き起こし: 歌詞が見つからない曲を Whisper で文字にする
 //   - タイミング合わせ: 時刻のない歌詞を曲に合わせる（Whisper で聞き取った位置と照合）
 // CPU だけで動かすため 1 曲ずつ順番に処理し、ワーカーは優先度を下げて動かす。
 import fs from 'node:fs';
@@ -27,7 +26,6 @@ function timeLimit(task, duration) {
   const min = 60 * 1000;
   if (task === 'detect') return 10 * min;
   if (task === 'align') return 15 * min + d * 3000;
-  if (task === 'transcribe') return 20 * min + d * 5000;
   return 30 * min;
 }
 

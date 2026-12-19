@@ -21,7 +21,6 @@ fs.mkdirSync(DIR, { recursive: true });
 
 const ACCEPT = 70; // これ以上なら自動で採用
 const REVIEW = 25; // これ以上なら「要確認」に候補として残す
-const TRANSCRIBE_MAX_SEC = 20 * 60; // これより長い曲（メドレー・DJ ミックスなど）は書き起こさない
 const UNKNOWN_ARTISTS = /^(?:unknown(?: artist)?|不明なアーティスト|various artists?|va|v\.a\.|オムニバス)$/i;
 
 const fileOf = (id) => path.join(DIR, `${id}.json`);
@@ -123,7 +122,7 @@ export function recordWorth(r) {
   return (
     (r.locked || r.edited || r.kindBy === 'manual' ? 1000 : 0) +
     ({ synced: 400, plain: 300, inst: 200, review: 100 }[r.status] || 0) +
-    (r.timing === 'ai' || r.timing === 'manual' || r.source === 'ai' ? 50 : 0) +
+    (r.timing === 'ai' || r.timing === 'manual' ? 50 : 0) +
     (r.ai?.state === 'done' || r.detect ? 10 : 0)
   );
 }
@@ -356,7 +355,7 @@ class LyricsService extends EventEmitter {
     if (rec.ai?.state === 'queued' && rec.ai.task) return void this.runAi(id, rec.ai.task, prio);
     if (!config.lyrics.aiAuto || rec.ai?.state === 'failed') return;
     if (rec.status === 'plain' && rec.timing == null) this.runAi(id, 'align', prio);
-    else if (rec.status === 'none' && rec.kind !== 'inst' && rec.kind !== 'novox' && !rec.ai) this.runAi(id, 'detect', prio);
+    else if (rec.status === 'none' && rec.kind === 'unknown' && !rec.ai) this.runAi(id, 'detect', prio);
   }
 
   enqueue(id, prio = PRIORITY.batch, force = false) {
@@ -448,7 +447,7 @@ class LyricsService extends EventEmitter {
       rec.reasons = ['楽器の演奏アルバムのため、歌詞サイトでは探していません'];
       this.write(rec);
       const aiPrio = this.aiPrio(prio);
-      if (aiPrio != null && rec.kind !== 'inst' && rec.kind !== 'novox') this.runAi(id, 'detect', aiPrio);
+      if (aiPrio != null && rec.kind === 'unknown') this.runAi(id, 'detect', aiPrio);
       return rec;
     }
 
@@ -509,10 +508,10 @@ class LyricsService extends EventEmitter {
     if (errors.length && !found.length) throw new Error(errors.join(' / '));
     rec.status = 'none';
     rec.lines = [];
-    // 見つからなかった: AI でボーカル判定 → 歌ものなら書き起こし
+    // 見つからなかった: 歌ものかインストかまだわからない曲は、AI でボーカル判定する
     this.write(rec);
     const aiPrio = this.aiPrio(prio);
-    if (aiPrio != null && rec.kind !== 'inst' && rec.kind !== 'novox') this.runAi(id, 'detect', aiPrio);
+    if (aiPrio != null && rec.kind === 'unknown') this.runAi(id, 'detect', aiPrio);
     return rec;
   }
 
@@ -534,7 +533,7 @@ class LyricsService extends EventEmitter {
     }
     rec.ai = null;
     this.write(rec);
-    // 歌詞が見つかったので、順番待ちの AI 解析（ボーカル判定・書き起こし）は取り消す
+    // 歌詞が見つかったので、順番待ちの AI 解析（ボーカル判定など）は取り消す
     ai.drop(new Set([rec.id]));
     const aiPrio = this.aiPrio(prio);
     if (rec.status === 'plain' && aiPrio != null) this.runAi(rec.id, 'align', aiPrio);
@@ -591,7 +590,6 @@ class LyricsService extends EventEmitter {
 
   aiArgs(task, track, rec) {
     if (task === 'detect') return { path: track.path, _duration: track.d };
-    if (task === 'transcribe') return { path: track.path, title: track.t, artist: track.a, _duration: track.d };
     if (task === 'align') {
       if (!rec?.lines?.length) return null;
       return { path: track.path, lines: rec.lines.map((l) => l.text), _duration: track.d };
@@ -628,34 +626,8 @@ class LyricsService extends EventEmitter {
         rec.kindBy = 'ai';
         rec.kindScore = Math.round(c.score * 100) / 100;
       }
+      // インスト・声だけの曲は「歌詞なし」に。歌ものの曲は見つからないまま（AI で書き起こしはしない）
       if (rec.kind === 'inst' || rec.kind === 'novox') rec.status = rec.lines.length ? rec.status : 'inst';
-      const wantText = rec.kind === 'vocal' && !rec.lines.length && !rec.locked;
-      if (wantText && (track?.d || 0) > TRANSCRIBE_MAX_SEC) {
-        rec.ai = { state: 'failed', task: 'transcribe', error: '20 分を超える曲は書き起こしません', at: Date.now() };
-        return this.write(rec);
-      }
-      this.write(rec);
-      // まとめて解析では、ボーカル判定とタイミング合わせを先に済ませてから書き起こす
-      if (wantText) this.runAi(id, 'transcribe', prio <= PRIORITY.batch ? PRIORITY.batch - 1 : prio);
-      return;
-    }
-    if (task === 'transcribe') {
-      // 待っている間にインスト・声だけと決まった曲には、聞き取った言葉を入れない
-      if (rec.locked || (fixedKind(rec) && rec.kind !== 'vocal')) return this.write(rec);
-      const lines = sanitizeLines(result.lines || []).filter((l) => l.text.trim());
-      if (lines.length >= 2) {
-        rec.lines = lines;
-        rec.status = 'synced';
-        rec.source = 'ai';
-        rec.sourceUrl = null;
-        rec.timing = 'ai';
-        rec.language = result.language || null;
-        rec.aiModel = result.model || null;
-      } else if (rec.kindBy === 'ai') {
-        // 聞き取れる言葉がほとんどない → 声だけの曲として扱う
-        rec.kind = 'novox';
-        rec.status = 'inst';
-      }
       return this.write(rec);
     }
     if (task === 'align') {
@@ -731,7 +703,7 @@ class LyricsService extends EventEmitter {
     if (rec.status === 'review' && !rec.candidates.length) {
       rec.status = 'none';
       this.write(rec);
-      if (ai.available && rec.kind !== 'inst' && rec.kind !== 'novox') this.runAi(id, 'detect', PRIORITY.user);
+      if (ai.available && rec.kind === 'unknown') this.runAi(id, 'detect', PRIORITY.user);
       return rec;
     }
     return this.write(rec);
@@ -864,11 +836,7 @@ class LyricsService extends EventEmitter {
       if (s.s === 'plain' && !s.tm) {
         this.runAi(id, 'align', PRIORITY.batch);
         n++;
-      } else if (missing && s.k === 'vocal') {
-        // ボーカル判定は済んでいて、書き起こしが途中で止まった曲
-        this.runAi(id, 'transcribe', PRIORITY.batch - 1);
-        n++;
-      } else if (missing && s.k !== 'inst' && s.k !== 'novox' && s.ai !== 'done') {
+      } else if (missing && s.k === 'unknown' && s.ai !== 'done') {
         this.runAi(id, 'detect', PRIORITY.batch);
         n++;
       }
@@ -953,7 +921,7 @@ function stripCandidate(c) {
 
 export const lyrics = new LyricsService();
 ai.on('status', () => {
-  // 解析が終わった直後に続きの書き起こしが予約されることがあるので、それを待ってから確かめる
+  // 解析が終わった直後に次の解析が予約されることがあるので、それを待ってから確かめる
   setImmediate(() => lyrics.checkAiBatchDone());
   lyrics.emitJobs();
 });
