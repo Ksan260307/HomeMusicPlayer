@@ -266,6 +266,7 @@ export const SOURCE_LABELS = {
   vocadb: 'VocaDB',
   utanet: '歌ネット',
   jlyric: 'J-Lyric',
+  utaten: 'UtaTen',
   ai: 'AI 書き起こし',
   manual: '手入力',
 };
