@@ -267,6 +267,7 @@ export const SOURCE_LABELS = {
   utanet: '歌ネット',
   jlyric: 'J-Lyric',
   utaten: 'UtaTen',
+  lyricsovh: 'lyrics.ovh',
   ai: 'AI 書き起こし',
   manual: '手入力',
 };

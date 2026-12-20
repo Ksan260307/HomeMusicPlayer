@@ -6,7 +6,7 @@ import { artEl } from './ui.js';
 import { go, enc } from './nav.js';
 
 export const SOURCE_LABELS = {
-  file: '曲ファイル（.lrc）', tag: '曲ファイル（タグ）', lrclib: 'LRCLIB', vocadb: 'VocaDB', utanet: '歌ネット', jlyric: 'J-Lyric', utaten: 'UtaTen', ai: 'AI 書き起こし', manual: '手入力',
+  file: '曲ファイル（.lrc）', tag: '曲ファイル（タグ）', lrclib: 'LRCLIB', vocadb: 'VocaDB', utanet: '歌ネット', jlyric: 'J-Lyric', utaten: 'UtaTen', lyricsovh: 'lyrics.ovh', ai: 'AI 書き起こし', manual: '手入力',
 };
 export const KIND_LABELS = { vocal: '歌もの', novox: '声のみ（歌詞なし）', inst: 'インスト', unknown: '判定不明' };
 export const TASK_LABELS = { detect: 'ボーカルを判定', align: 'タイミングを合わせ' };
