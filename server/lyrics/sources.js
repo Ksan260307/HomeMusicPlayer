@@ -268,6 +268,12 @@ export const SOURCE_LABELS = {
   jlyric: 'J-Lyric',
   utaten: 'UtaTen',
   lyricsovh: 'lyrics.ovh',
+  joysound: 'JOYSOUND',
+  kashinavi: '歌詞ナビ',
+  darklyrics: 'DarkLyrics',
+  ufret: 'U-FRET',
+  keytube: 'KeyTube',
+  web: 'ネットのページ',
   ai: 'AI 書き起こし',
   manual: '手入力',
 };
