@@ -413,6 +413,13 @@ class LyricsService extends EventEmitter {
       rec.kind = prev.kind;
       rec.kindBy = 'manual';
     }
+    // 探しているあいだに手で「歌もの・歌詞なし」を決めた・鍵をかけた・歌詞を直した曲は、
+    // 探す前に読んだ古い内容で上書きせず、手で変えたほうを残す
+    const changedByHand = () => {
+      const cur = this.read(id);
+      if (!cur) return null;
+      return (cur.kindBy === 'manual' && rec.kindBy !== 'manual') || (cur.locked && !rec.locked) || (cur.edited && !rec.edited) ? cur : null;
+    };
     const info = searchInfo(track);
     rec.checkedAt = Date.now();
     rec.error = null;
@@ -434,6 +441,8 @@ class LyricsService extends EventEmitter {
 
     // 1) 曲ファイルの .lrc / 埋め込み歌詞
     const local = await fromLocalFiles(track);
+    const byHand = changedByHand();
+    if (byHand) return byHand;
     if (local.length) {
       const best = local.find((c) => c.synced) || local[0];
       return this.adopt(rec, best, { score: 200, reasons: ['曲ファイルの歌詞'] }, prio);
@@ -489,6 +498,8 @@ class LyricsService extends EventEmitter {
         await search({ ...info, artist: co }, `共演の歌手名（${co}）で検索`);
       }
     }
+    const byHandAfter = changedByHand();
+    if (byHandAfter) return byHandAfter;
 
     const usable = found.filter(isUsable).sort((a, b) => b.score - a.score || Number(!!b.synced) - Number(!!a.synced));
     const accepted = usable.filter((c) => c.score >= ACCEPT);
