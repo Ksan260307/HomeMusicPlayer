@@ -283,6 +283,14 @@ export class LyricsPanel {
       rec.candidates.forEach((c, i) => this.body.append(candidateCard(t.id, c, i)));
       return;
     }
+    if (status === 'inst' && rec.kind === 'vocal') {
+      // 歌ものだが、ネットに歌詞が見つからなかった曲
+      this.body.append(h('div.ly-msg', icon('lyrics', 'big-dim'), '歌詞なし（ネットに歌詞が見つかりませんでした）',
+        h('div.ly-msg-btns',
+          h('button.btn.small', { type: 'button', onclick: () => go(`#/lyrics/${enc(t.id)}`) }, '歌詞を入力する'),
+          h('button.btn.small', { type: 'button', onclick: () => lyricsStore.action(t.id, 'refetch').then(() => toast('もう一度探しています')).catch((e) => toast(e.message)) }, '再検索'))));
+      return;
+    }
     if (status === 'inst') {
       this.body.append(h('div.ly-msg', icon('music', 'big-dim'), rec.kind === 'novox' ? '歌詞のない曲です（声のみ）' : 'インストゥルメンタル（歌詞なし）',
         h('div.ly-msg-btns', h('button.btn.small', { type: 'button', onclick: () => go(`#/lyrics/${enc(t.id)}`) }, '歌詞を入力する'))));
@@ -437,7 +445,7 @@ class Karaoke {
     this.lines = rec?.lines || [];
     this.synced = rec?.status === 'synced';
     this.last = null;
-    if (!this.lines.some((l) => l.text.trim())) this.show(rec?.status === 'inst' ? '♪ インストゥルメンタル ♪' : '歌詞がありません');
+    if (!this.lines.some((l) => l.text.trim())) this.show(rec?.status === 'inst' && rec.kind !== 'vocal' ? '♪ インストゥルメンタル ♪' : '歌詞がありません');
     else if (!this.synced) this.showPlain();
     else this.stage.classList.remove('plain');
   }

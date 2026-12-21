@@ -509,7 +509,8 @@ class LyricsService extends EventEmitter {
       return this.write(rec);
     }
     if (errors.length && !found.length) throw new Error(errors.join(' / '));
-    rec.status = 'none';
+    // 「歌詞なし」にしてあった歌ものの曲は、探し直しても見つからなければ「歌詞なし」のまま
+    rec.status = prev?.status === 'inst' && rec.kind === 'vocal' ? 'inst' : 'none';
     rec.lines = [];
     // 見つからなかった: 歌ものかインストかまだわからない曲は、AI でボーカル判定する
     this.write(rec);
@@ -756,12 +757,14 @@ class LyricsService extends EventEmitter {
 
   // ---------------------------------------------------------------- 一覧・まとめて処理
   counts() {
-    const c = { synced: 0, plain: 0, inst: 0, none: 0, review: 0, error: 0, unknown: 0, unchecked: 0 };
+    const c = { synced: 0, plain: 0, inst: 0, instrumental: 0, none: 0, review: 0, error: 0, unknown: 0, unchecked: 0 };
     for (const id of library.tracks.keys()) {
       const s = this.index.get(id);
       if (!s) c.unchecked++;
       else {
-        c[s.s] = (c[s.s] || 0) + 1;
+        // 「歌詞なし」は歌ものなのに歌詞が見つからない曲だけ。インスト・BGM など歌詞の付かない曲は別に数える
+        const key = s.s === 'inst' && s.k !== 'vocal' ? 'instrumental' : s.s;
+        c[key] = (c[key] || 0) + 1;
         if (s.k === 'unknown' && s.s === 'none') c.unknown++;
       }
     }
@@ -779,7 +782,7 @@ class LyricsService extends EventEmitter {
             : filter === 'none' ? s.s === 'none' || s.s === 'error'
               : filter === 'plain' ? s.s === 'plain'
                 : filter === 'ai' ? s.src === 'ai' || s.tm === 'ai'
-                  : filter === 'inst' ? s.s === 'inst'
+                  : filter === 'inst' ? s.s === 'inst' && s.k === 'vocal'
                     : false;
       if (!hit) continue;
       const rec = filter === 'review' || filter === 'unknown' ? this.read(id) : null;

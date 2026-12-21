@@ -358,7 +358,8 @@ export function lyricsReviewView(route) {
     const cell = (label, n, f) => h(f ? 'button.lr-count' : 'div.lr-count', f ? { type: 'button', onclick: () => setFilter(f) } : {}, h('strong', (n || 0).toLocaleString('ja-JP')), h('span', label));
     fill(countsEl, 
       cell('時刻つき', c.synced), cell('タイミングなし', c.plain, 'plain'), cell('歌詞なし', c.inst, 'inst'),
-      cell('見つからない', (c.none || 0) + (c.error || 0), 'none'), cell('要確認', c.review, 'review'), cell('未確認', c.unchecked));
+      cell('見つからない', (c.none || 0) + (c.error || 0), 'none'), cell('要確認', c.review, 'review'), cell('未確認', c.unchecked),
+      cell('インスト・BGM など', c.instrumental));
   };
 
   const renderBatch = () => {
@@ -422,6 +423,7 @@ export function lyricsReviewView(route) {
       groups.get(it.folder).push({ ...it, t });
     }
     if (filter === 'unknown') listEl.append(h('p.dim.small', 'キー操作: 行を選んで V＝歌もの / N＝声のみ / I＝インスト / P＝試聴（曲の 4 割の位置から）'));
+    if (filter === 'inst') listEl.append(h('p.dim.small', '歌が入っているのに、ネットで歌詞が見つからなかった曲です。サントラ・BGM・インストなど歌詞の付かない曲はここには出しません。歌のない曲は「インスト」で外せます'));
     for (const [folder, list] of groups) {
       const g = h('section.lr-group', h('h2.lr-folder', icon('folder', 'ic-sm'), folder, h('span.dim', ` ${list.length} 曲`)));
       for (const it of list) {
@@ -457,6 +459,11 @@ export function lyricsReviewView(route) {
             actions.append(h('button.btn.small', { type: 'button', onclick: () => lyricsStore.action(t.id, 'ai', { task: filter === 'plain' ? 'align' : 'detect' }).then(() => { row.classList.add('done'); toast('AI 解析を予約しました'); }).catch((e) => toast(e.message)) }, icon('sparkle', 'ic-sm'), h('span', filter === 'plain' ? 'AI で合わせる' : 'AI 解析')));
           }
           if (filter === 'none') actions.append(h('button.btn.small', { type: 'button', onclick: () => lyricsStore.action(t.id, 'refetch').then(() => toast('探し直しています')).catch((e) => toast(e.message)) }, '再検索'));
+          if (filter === 'inst') {
+            actions.append(
+              iconButton('play', '試聴', () => preview(t), 'lr-btn'),
+              h('button.btn.small', { type: 'button', onclick: () => decide(t.id, 'inst', row) }, 'インスト'));
+          }
         }
         actions.append(h('button.btn.small', { type: 'button', onclick: () => go(`#/lyrics/${enc(t.id)}`) }, icon('edit', 'ic-sm'), h('span', '編集')));
         g.append(row);
