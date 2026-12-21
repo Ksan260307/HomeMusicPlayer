@@ -273,6 +273,8 @@ export const SOURCE_LABELS = {
   darklyrics: 'DarkLyrics',
   ufret: 'U-FRET',
   keytube: 'KeyTube',
+  jtotal: 'J-Total Music',
+  rocklyric: 'ROCK LYRIC',
   web: 'ネットのページ',
   ai: 'AI 書き起こし',
   manual: '手入力',
